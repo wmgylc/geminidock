@@ -1836,6 +1836,7 @@ if cmd == "self-test-allow-button" {
     var btnId = ""
     var btnTitle = ""
     var btnDesc = ""
+    var heading = ""
     var i = 1
     while i < args.count {
         if args[i] == "--id", i + 1 < args.count {
@@ -1847,9 +1848,21 @@ if cmd == "self-test-allow-button" {
         } else if args[i] == "--desc", i + 1 < args.count {
             btnDesc = args[i + 1]
             i += 2
+        } else if args[i] == "--heading", i + 1 < args.count {
+            heading = args[i + 1]
+            i += 2
         } else {
             i += 1
         }
+    }
+    if !heading.isEmpty {
+        let name = toolConfirmationName(heading)
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: name != nil ? "matched" : "not_matched",
+            tool_allowed: name
+        ))
     }
     let matched = isAllowConfirmationButton(id: btnId, title: btnTitle, desc: btnDesc)
     emitAndExit(JSONResult(
@@ -2711,11 +2724,14 @@ if cmd == "dispatch" {
 
 // 匹配工具运行确认的完整标题，避免把「允许」通用按钮当作工具授权。
 func toolConfirmationName(_ text: String) -> String? {
+    let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if title == "运行命令" || title.lowercased() == "run command" {
+        return title
+    }
     let patterns = [
         #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
         #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
     ]
-    let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
     for pattern in patterns {
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
@@ -2723,6 +2739,22 @@ func toolConfirmationName(_ text: String) -> String? {
         return String(title[range])
     }
     return nil
+}
+
+func isCommandCardHeading(_ text: String) -> Bool {
+    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return t == "运行命令" || t.lowercased() == "run command"
+}
+
+func isDenyConfirmationButton(id: String, title: String, desc: String) -> Bool {
+    if id == "tab_stop_拒绝" || id.lowercased() == "tab_stop_deny" {
+        return true
+    }
+    let vals = Set([title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    desc.trimmingCharacters(in: .whitespacesAndNewlines),
+                    title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()])
+    return !vals.isDisjoint(with: ["拒绝", "deny"])
 }
 
 func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
@@ -2747,7 +2779,7 @@ func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool 
 }
 
 func allowToolConfirmation(_ window: AXUIElement) -> String? {
-    // 依据: 与 conv-status 的会话正文 AX 扫描同深度。只在含标题和按钮的紧邻容器按。
+    // 依据: 与 conv-status 的会话正文 AX 扫描同深度。只在含标题和按钮的紧邻容器按，并支持 v1.156+「运行命令」卡片。
     let promptDepth = 18
     let isPrompt: (AXUIElement) -> Bool = { el in
         let role = axString(el, kAXRoleAttribute)
@@ -2758,34 +2790,127 @@ func allowToolConfirmation(_ window: AXUIElement) -> String? {
     }
     var titles: [AXUIElement] = []
     axFindAll(window, maxDepth: promptDepth, pred: isPrompt, out: &titles)
-    guard titles.count == 1, let title = titles.first,
-          let name = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap({
-              toolConfirmationName(axString(title, $0))
-          }).first else { return nil }
-    var container = axParent(title)
-    // 依据: 标题、内容与操作区通常同卡或隔一层布局组；再向外可能碰到无关确认。
-    let cardParentLimit = 3
-    for _ in 0..<cardParentLimit {
-        guard let card = container, !CFEqual(card, window) else { return nil }
-        let role = axString(card, kAXRoleAttribute)
-        if role != "AXGroup" && role != "AXSheet" { return nil }
-        var buttons: [AXUIElement] = []
-        axFindAll(card, maxDepth: cardParentLimit, pred: { el in
-            guard axString(el, kAXRoleAttribute) == "AXButton",
-                  axBool(el, kAXEnabledAttribute) == true else { return false }
-            return isAllowConfirmationButton(
-                id: axString(el, kAXIdentifierAttribute),
-                title: axString(el, kAXTitleAttribute),
-                desc: axString(el, kAXDescriptionAttribute)
-            )
-        }, out: &buttons)
-        guard buttons.count <= 1 else { return nil }
-        if let button = buttons.first {
-            return axPress(button) == .success ? name : nil
+
+    // 先过滤出真正处于待确认状态的卡片（容器内含唯一的可用「允许」按钮），避免旧回合已结束卡片干扰。
+    var actionable: [(button: AXUIElement, name: String)] = []
+    for title in titles {
+        guard let rawName = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap({
+            toolConfirmationName(axString(title, $0))
+        }).first else { continue }
+        let isNewCommandCard = isCommandCardHeading(rawName)
+        var container = axParent(title)
+        let cardParentLimit = 3
+        for _ in 0..<cardParentLimit {
+            guard let card = container, !CFEqual(card, window) else { break }
+            let role = axString(card, kAXRoleAttribute)
+            if role != "AXGroup" && role != "AXSheet" { break }
+            var allowBtns: [AXUIElement] = []
+            axFindAll(card, maxDepth: cardParentLimit, pred: { el in
+                guard axString(el, kAXRoleAttribute) == "AXButton",
+                      axBool(el, kAXEnabledAttribute) == true else { return false }
+                return isAllowConfirmationButton(
+                    id: axString(el, kAXIdentifierAttribute),
+                    title: axString(el, kAXTitleAttribute),
+                    desc: axString(el, kAXDescriptionAttribute)
+                )
+            }, out: &allowBtns)
+            if allowBtns.count > 1 { break }
+            if let button = allowBtns.first {
+                if isNewCommandCard {
+                    // v1.156+「运行命令」卡片要求同时存在「命令/Command」字段或「拒绝/Deny」按钮，确保不是无关卡片。
+                    let hasCommandOrDeny = axFind(card, maxDepth: cardParentLimit, pred: { el in
+                        let r = axString(el, kAXRoleAttribute)
+                        if r == "AXButton" {
+                            return isDenyConfirmationButton(
+                                id: axString(el, kAXIdentifierAttribute),
+                                title: axString(el, kAXTitleAttribute),
+                                desc: axString(el, kAXDescriptionAttribute)
+                            )
+                        }
+                        if r == "AXStaticText" {
+                            let v = axString(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                            return v == "命令" || v.lowercased() == "command"
+                        }
+                        return false
+                    }) != nil
+                    if !hasCommandOrDeny {
+                        container = axParent(card)
+                        continue
+                    }
+                }
+                if !actionable.contains(where: { CFEqual($0.button, button) }) {
+                    actionable.append((button, rawName))
+                }
+                break
+            }
+            container = axParent(card)
         }
-        container = axParent(card)
     }
-    return nil
+    if actionable.count == 1, let target = actionable.first {
+        return axPress(target.button) == .success ? target.name : nil
+    }
+    if actionable.count > 1 {
+        return nil
+    }
+
+    // 兜底通用放行：正文区任意成对出现「允许/Allow + 拒绝/Deny」的工具审批卡片（无论标题文案如何改版），避免新命令卡住。
+    let contentScope = findContentContainer(window) ?? window
+    var allAllowBtns: [AXUIElement] = []
+    axFindAll(contentScope, maxDepth: promptDepth, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton",
+              axBool(el, kAXEnabledAttribute) == true else { return false }
+        return isAllowConfirmationButton(
+            id: axString(el, kAXIdentifierAttribute),
+            title: axString(el, kAXTitleAttribute),
+            desc: axString(el, kAXDescriptionAttribute)
+        )
+    }, out: &allAllowBtns)
+
+    var paired: [(button: AXUIElement, label: String)] = []
+    for btn in allAllowBtns {
+        var container = axParent(btn)
+        let cardParentLimit = 3
+        for _ in 0..<cardParentLimit {
+            guard let card = container, !CFEqual(card, window), !CFEqual(card, contentScope) else { break }
+            let role = axString(card, kAXRoleAttribute)
+            if role != "AXGroup" && role != "AXSheet" { break }
+            var cardButtons: [AXUIElement] = []
+            axFindAll(card, maxDepth: cardParentLimit, pred: { el in
+                axString(el, kAXRoleAttribute) == "AXButton"
+            }, out: &cardButtons)
+            let cardAllows = cardButtons.filter { el in
+                axBool(el, kAXEnabledAttribute) == true && isAllowConfirmationButton(
+                    id: axString(el, kAXIdentifierAttribute),
+                    title: axString(el, kAXTitleAttribute),
+                    desc: axString(el, kAXDescriptionAttribute)
+                )
+            }
+            let cardDenies = cardButtons.filter { el in
+                isDenyConfirmationButton(
+                    id: axString(el, kAXIdentifierAttribute),
+                    title: axString(el, kAXTitleAttribute),
+                    desc: axString(el, kAXDescriptionAttribute)
+                )
+            }
+            if cardAllows.count > 1 { break }
+            if cardAllows.count == 1 && !cardDenies.isEmpty {
+                let headingText = axFind(card, maxDepth: cardParentLimit, pred: { el in
+                    let r = axString(el, kAXRoleAttribute)
+                    return r == "AXHeading" || r == "AXStaticText"
+                }).flatMap { el in
+                    [axString(el, kAXDescriptionAttribute), axString(el, kAXValueAttribute), axString(el, kAXTitleAttribute)]
+                        .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                } ?? "tool_confirmation_card"
+                if !paired.contains(where: { CFEqual($0.button, btn) }) {
+                    paired.append((btn, String(headingText.prefix(40))))
+                }
+                break
+            }
+            container = axParent(card)
+        }
+    }
+    guard paired.count == 1, let fallbackTarget = paired.first else { return nil }
+    return axPress(fallbackTarget.button) == .success ? fallbackTarget.label : nil
 }
 
 

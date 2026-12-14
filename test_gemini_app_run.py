@@ -3159,6 +3159,26 @@ function run(argv) {
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout).get("tool_allowed"), "matched", btn_id)
 
+    def test_ax_helper_allow_command_card_headings(self):
+        """ax_helper 支持新版「运行命令 / Run command」与旧版「要运行 “xxx” 吗？」确认卡标题。"""
+        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
+        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+        for heading, expected in (
+            ("运行命令", "运行命令"),
+            ("Run command", "Run command"),
+            ("要运行 “bash” 吗？", "bash"),
+            ('Do you want to run "pytest"?', "pytest"),
+        ):
+            p = subprocess.run([str(helper_bin), "self-test-allow-button", "--heading", heading],
+                               capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout).get("tool_allowed"), expected, heading)
+        for bad in ("普通提示", "Delete this chat?", "允许远程桌面"):
+            p = subprocess.run([str(helper_bin), "self-test-allow-button", "--heading", bad],
+                               capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIsNone(json.loads(p.stdout).get("tool_allowed"), bad)
+
     def test_ax_helper_rename_context_menu_real_fixture(self):
         """基于真机 AXCell/AXMenu 夹具：同格内同 conv_id 菜单（即使 frame=0）可命中，且拒绝误命中其他会话的隐藏菜单。"""
         helper_bin = CLI_BIN.parent / "gemini-ax-helper"
