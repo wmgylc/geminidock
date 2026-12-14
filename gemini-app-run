@@ -1155,6 +1155,11 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
             idx += 1
 
 
+# 依据: Gemini.app 异步子 Agent 回调唤醒轮可能丢失 Connected Folder 文件写入工具，源头禁止异步等待并在续跑回合兜底落盘
+SYNC_EXECUTION_GUARD = "严禁启动异步后台子 Agent 并结束回合等待回调（回调唤醒轮可能丢失文件写入工具）；请在当前主回合内直接完成读写与落盘。"
+CONTINUE_RECOVERY_NOTE = "若上一轮在异步回调中已完成分析但缺少文件写入工具，请直接用本回合已恢复的写入工具把完整结果写入上述 result.md 并最后一行单独写 DONE。"
+
+
 def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     """根据实际挂载根目录生成给 Gemini 的开场词。
 
@@ -1169,6 +1174,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
             f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
             f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"{SYNC_EXECUTION_GUARD}"
             f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
@@ -1177,6 +1183,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
         f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
         f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"{SYNC_EXECUTION_GUARD}"
         f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
     )
 
@@ -1189,12 +1196,14 @@ def build_continue_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
         return (
             f"继续按 .gemini-task/{task_id}/brief.md 做完剩下的项，"
             f"接着往 result.md 追加，全部做完最后一行写 DONE。"
+            f"{CONTINUE_RECOVERY_NOTE}{SYNC_EXECUTION_GUARD}"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
         f"继续按 {rel_task}/brief.md 做完剩下的项，"
         f"接着往 {rel_task}/result.md 追加，全部做完最后一行写 DONE。"
+        f"{CONTINUE_RECOVERY_NOTE}{SYNC_EXECUTION_GUARD}"
     )
 
 
@@ -1207,6 +1216,7 @@ def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
             f"【追问】沿用本对话上下文，读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"把本次追问的结果分批写进新的 .gemini-task/{task_id}/result.md，"
             f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"{SYNC_EXECUTION_GUARD}"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
@@ -1214,6 +1224,7 @@ def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
         f"【追问】沿用本对话上下文，项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，把本次追问的结果分批写进新的 {rel_task}/result.md，"
         f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"{SYNC_EXECUTION_GUARD}"
     )
 
 

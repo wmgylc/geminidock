@@ -3572,6 +3572,18 @@ function run(argv) {
             data = json.loads(p.stdout)
             self.assertEqual(data.get("deleted"), expect, (flags, data))
 
+    def test_prompts_include_sync_guard_and_continue_recovery_note(self):
+        """验证开场词、追问词和续跑词均包含禁止异步子 Agent 回调及续跑恢复落盘约束。"""
+        mod = self._load_cli_module(self.state_dir)
+        for mount in (str(self.child_a), str(self.parent_a)):
+            p1 = mod.build_prompt(self.child_a, mount, "20261214-000001")
+            p2 = mod.build_followup_prompt(self.child_a, mount, "20261214-000002")
+            p3 = mod.build_continue_prompt(self.child_a, mount, "20261214-000001")
+            self.assertIn("严禁启动异步后台子 Agent", p1)
+            self.assertIn("严禁启动异步后台子 Agent", p2)
+            self.assertIn("严禁启动异步后台子 Agent", p3)
+            self.assertIn("恢复的写入工具", p3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
