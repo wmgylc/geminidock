@@ -13,6 +13,9 @@ gemini-app-run: 把本机 /Applications/Gemini.app 任务模式当作纯后台 C
   gemini-app-run status [--all]
   gemini-app-run check
   gemini-app-run dump
+  gemini-app-run conv-health --conv-id <会话ID>
+  gemini-app-run rename-conv --conv-id <会话ID> --title <标题>
+  gemini-app-run cleanup-mcp [--max-idle-hours 24] [--dry-run] [--json]
   gemini-app-run dismiss-backup-prompt
 """
 
@@ -192,6 +195,11 @@ MAX_QUALITY_FOLLOWUPS = 2
 QUALITY_REQUIRED_SECTIONS = ("结果", "改动", "验证", "没做完", "要我接手")
 # 依据: brief 约定首行含 [重] 或 [方案] 时切最强思考档，其余用默认档
 MODEL_TIER_HEAVY_MARKERS = ("[重]", "[方案]")
+# 依据: MCP 发起的对话统一使用 [MCP] 前缀，便于侧栏识别与过期自动清理
+MCP_CONV_PREFIX = "[MCP]"
+# 依据: 用户要求超过 1 天(86400s)未活跃的 [MCP] 对话自动删除
+DEFAULT_MCP_STALE_SEC = 24 * 3600.0
+MIN_MCP_STALE_SEC = 0.2
 
 # 退出码约定:
 # 0   - 成功 (result.md 出现末行 DONE)
@@ -1515,6 +1523,266 @@ def save_pool(pool: dict):
     tmp.replace(POOL_FILE)
 
 
+def get_mcp_registry_file() -> Path:
+    """测试环境隔离到 STATE_DIR；生产环境落盘到 ~/.local/state/geminidock，避免重启 /tmp 清空丢失活跃时间。"""
+    if os.environ.get("GEMINI_APP_RUN_STATE_DIR", "").strip():
+        return STATE_DIR / "mcp_conversations.json"
+    return Path.home() / ".local" / "state" / "geminidock" / "mcp_conversations.json"
+
+
+def get_mcp_stale_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_MCP_STALE_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_MCP_STALE_SEC, float(raw))
+        except ValueError:
+            pass
+    return float(DEFAULT_MCP_STALE_SEC)
+
+
+def load_mcp_registry() -> dict:
+    path = get_mcp_registry_file()
+    if not path.exists():
+        return {"conversations": {}, "last_cleanup_ts": 0.0}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            convs = data.get("conversations")
+            if not isinstance(convs, dict):
+                convs = {}
+            return {
+                "conversations": convs,
+                "last_cleanup_ts": float(data.get("last_cleanup_ts") or 0.0),
+            }
+    except Exception:
+        pass
+    return {"conversations": {}, "last_cleanup_ts": 0.0}
+
+
+def save_mcp_registry(reg: dict):
+    path = get_mcp_registry_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def record_mcp_conversation(
+    conv_id: str,
+    conv_title: str = "",
+    mount_dir: str = "",
+    active_ts: float | None = None,
+):
+    cid = (conv_id or "").strip()
+    if not cid:
+        return
+    now = float(active_ts if active_ts is not None else time.time())
+    reg = load_mcp_registry()
+    convs = reg.setdefault("conversations", {})
+    prev = convs.get(cid) if isinstance(convs.get(cid), dict) else {}
+    title = (conv_title or "").strip() or str(prev.get("conv_title") or "")
+    convs[cid] = {
+        "conv_id": cid,
+        "conv_title": title,
+        "mount_dir": mount_dir or str(prev.get("mount_dir") or ""),
+        "created_ts": float(prev.get("created_ts") or now),
+        "last_active_ts": max(float(prev.get("last_active_ts") or 0.0), now),
+    }
+    save_mcp_registry(reg)
+
+
+def _task_last_active_map() -> dict[str, float]:
+    out: dict[str, float] = {}
+    if not TASKS_DIR.is_dir():
+        return out
+    for p in TASKS_DIR.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        cid = str(data.get("conv_id") or "").strip()
+        if not cid:
+            continue
+        ts = 0.0
+        for key in ("finished_at", "app_checked_at", "started_at", "queued_at"):
+            val = data.get(key)
+            if isinstance(val, str) and val:
+                try:
+                    ts = max(ts, datetime.datetime.fromisoformat(val.replace("Z", "+00:00")).timestamp())
+                except Exception:
+                    pass
+        if ts <= 0.0:
+            try:
+                ts = p.stat().st_mtime
+            except OSError:
+                pass
+        if ts > out.get(cid, 0.0):
+            out[cid] = ts
+    return out
+
+
+def cmd_cleanup_mcp(args) -> int:
+    ensure_state_dirs()
+    if getattr(args, "max_idle_sec", None) is not None:
+        stale_sec = max(MIN_MCP_STALE_SEC, float(args.max_idle_sec))
+    elif getattr(args, "max_idle_hours", None) is not None:
+        stale_sec = max(MIN_MCP_STALE_SEC, float(args.max_idle_hours) * 3600.0)
+    else:
+        stale_sec = get_mcp_stale_sec()
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    with fair_lock("cleanup-mcp", LOCK_PRIORITY_LOW):
+        code, data = run_helper_json(["list-convs"])
+        if code == 11:
+            payload = {
+                "ok": True,
+                "code": 0,
+                "skipped_not_running": True,
+                "deleted": [],
+                "kept": [],
+                "errors": [],
+                "message": "Gemini.app 未运行，跳过过期 [MCP] 对话清理",
+            }
+            if getattr(args, "json", False):
+                print(json.dumps(payload, ensure_ascii=False))
+            else:
+                print(payload["message"])
+            return 0
+        if code != 0 or not data.get("ok"):
+            err = data.get("error") or f"list-convs 失败（退出码 {code}）"
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "code": code or 1, "error": err}, ensure_ascii=False))
+            else:
+                eprint(f"清理失败：{err}")
+            return code if code != 0 else 1
+
+        now = time.time()
+        pool = load_pool()
+        pool_dirty = reap_dead_pool_leases(pool)
+        pool_convs = pool.get("conversations", {})
+        reg = load_mcp_registry()
+        reg_convs = reg.setdefault("conversations", {})
+        task_ts_map = _task_last_active_map()
+
+        live_convs = data.get("conversations") or []
+        live_ids: set[str] = set()
+        deleted: list[dict] = []
+        kept: list[dict] = []
+        errors: list[dict] = []
+
+        for item in live_convs:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("conv_id") or "").strip()
+            if not cid:
+                continue
+            live_ids.add(cid)
+            live_title = str(item.get("title") or "").strip()
+            if not live_title.startswith(MCP_CONV_PREFIX):
+                continue
+
+            pool_entry = pool_convs.get(cid) if isinstance(pool_convs.get(cid), dict) else {}
+            pool_busy = (
+                pool_entry.get("status") == "busy"
+                and pid_alive(int(pool_entry.get("busy_pid") or 0))
+            )
+            if item.get("busy") or item.get("needs_attention") or pool_busy:
+                prev = reg_convs.get(cid) if isinstance(reg_convs.get(cid), dict) else {}
+                reg_convs[cid] = {
+                    "conv_id": cid,
+                    "conv_title": live_title,
+                    "mount_dir": str(pool_entry.get("mount_dir") or prev.get("mount_dir") or ""),
+                    "created_ts": float(prev.get("created_ts") or now),
+                    "last_active_ts": now,
+                }
+                kept.append({"conv_id": cid, "title": live_title, "reason": "active"})
+                continue
+
+            reg_entry = reg_convs.get(cid) if isinstance(reg_convs.get(cid), dict) else {}
+            candidates = [
+                float(reg_entry.get("last_active_ts") or 0.0),
+                float(pool_entry.get("last_used_ts") or 0.0),
+                float(task_ts_map.get(cid) or 0.0),
+            ]
+            last_active_ts = max(candidates)
+            if last_active_ts <= 0.0:
+                reg_convs[cid] = {
+                    "conv_id": cid,
+                    "conv_title": live_title,
+                    "mount_dir": str(pool_entry.get("mount_dir") or ""),
+                    "created_ts": now,
+                    "last_active_ts": now,
+                }
+                kept.append({"conv_id": cid, "title": live_title, "reason": "first_seen_recorded"})
+                continue
+
+            idle_sec = now - last_active_ts
+            if idle_sec < stale_sec:
+                reg_convs[cid] = {
+                    "conv_id": cid,
+                    "conv_title": live_title,
+                    "mount_dir": str(pool_entry.get("mount_dir") or reg_entry.get("mount_dir") or ""),
+                    "created_ts": float(reg_entry.get("created_ts") or last_active_ts),
+                    "last_active_ts": last_active_ts,
+                }
+                kept.append({"conv_id": cid, "title": live_title, "reason": "within_retention", "idle_sec": round(idle_sec, 1)})
+                continue
+
+            # 删前再次确认侧栏实时标题开头严格为 [MCP]
+            if not live_title.startswith(MCP_CONV_PREFIX):
+                kept.append({"conv_id": cid, "title": live_title, "reason": "prefix_mismatch"})
+                continue
+
+            if dry_run:
+                deleted.append({"conv_id": cid, "title": live_title, "idle_sec": round(idle_sec, 1), "dry_run": True})
+                continue
+
+            d_code, d_resp = run_helper_json(
+                ["delete-conv", "--conv-id", cid, "--require-prefix", MCP_CONV_PREFIX],
+                timeout_sec=RENAME_HELPER_TIMEOUT_SEC + 10.0,
+            )
+            if d_code == 0 and d_resp.get("ok") and d_resp.get("deleted"):
+                deleted.append({"conv_id": cid, "title": live_title, "idle_sec": round(idle_sec, 1)})
+                if cid in pool_convs:
+                    del pool_convs[cid]
+                    pool_dirty = True
+                reg_convs.pop(cid, None)
+            else:
+                errors.append({
+                    "conv_id": cid,
+                    "title": live_title,
+                    "code": d_code,
+                    "error": d_resp.get("error") or f"exit {d_code}",
+                })
+
+        if live_ids:
+            for old_cid in list(reg_convs.keys()):
+                if old_cid not in live_ids:
+                    del reg_convs[old_cid]
+
+        if not dry_run:
+            reg["last_cleanup_ts"] = now
+            save_mcp_registry(reg)
+            if pool_dirty:
+                save_pool(pool)
+
+    payload = {
+        "ok": len(errors) == 0,
+        "code": 0 if len(errors) == 0 else 1,
+        "stale_sec": stale_sec,
+        "dry_run": dry_run,
+        "deleted": deleted,
+        "kept": kept,
+        "errors": errors,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        action = "演练命中" if dry_run else "已删除"
+        print(f"[gemini-app-run] MCP 过期会话清理：{action} {len(deleted)} 条，保留 {len(kept)} 条，失败 {len(errors)} 条。")
+    return 0 if len(errors) == 0 else 1
+
+
 def reap_dead_pool_leases(pool: dict) -> bool:
     """回收已退出进程占用的会话槽位，防止异常退出导致死锁；若任务记录未写 DONE，则由 _latest_task_unfinished_conv_ids 排除复用。"""
     changed = False
@@ -1670,6 +1938,14 @@ def release_pool_lease(
                     reserve_sec = get_reserve_sec()
                     entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
                 save_pool(pool)
+                conv_title = str(entry.get("conv_title") or "")
+                if conv_title.startswith(MCP_CONV_PREFIX) or os.environ.get("GEMINI_APP_MCP_MANAGED") == "1":
+                    record_mcp_conversation(
+                        conv_id,
+                        conv_title=conv_title,
+                        mount_dir=str(entry.get("mount_dir") or ""),
+                        active_ts=now,
+                    )
     except OSError:
         pass
 
@@ -1723,6 +1999,8 @@ def dispatch_new_conversation_locked(
                 if app_tag:
                     convs[new_cid]["app_tag"] = app_tag
                 save_pool(pool)
+                if conv_title.startswith(MCP_CONV_PREFIX) or os.environ.get("GEMINI_APP_MCP_MANAGED") == "1":
+                    record_mcp_conversation(new_cid, conv_title=conv_title, mount_dir=actual_mount_now)
                 if conv_title:
                     rename_conversation_best_effort(new_cid, conv_title)
     return code, resp, new_cid
@@ -2349,8 +2627,11 @@ def cmd_run(args) -> int:
     line_name = (getattr(args, "line", None) or "").strip()
     app_tag = (getattr(args, "app_tag", None) or "").strip()
     conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
+    mcp_managed = bool(getattr(args, "mcp_managed", False) or os.environ.get("GEMINI_APP_MCP_MANAGED") == "1")
     if not conv_title and line_name:
         conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
+    if mcp_managed and conv_title and not conv_title.startswith(MCP_CONV_PREFIX):
+        conv_title = f"{MCP_CONV_PREFIX} {conv_title}"[:MAX_CONV_TITLE_CHARS]
     rename_ok = False
     rename_err = ""
     state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
@@ -2511,6 +2792,8 @@ def cmd_run(args) -> int:
                                 convs[target_conv_id]["app_tag"] = eff_tag
                             save_pool(pool)
                             leased_conv_id = target_conv_id
+                            if mcp_managed or eff_title.startswith(MCP_CONV_PREFIX):
+                                record_mcp_conversation(target_conv_id, conv_title=eff_title, mount_dir=actual_mount_now)
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
                         else:
@@ -2666,6 +2949,8 @@ def cmd_run(args) -> int:
                                 convs[cid]["app_tag"] = app_tag
                             save_pool(pool)
                             leased_conv_id = cid
+                            if mcp_managed or conv_title.startswith(MCP_CONV_PREFIX):
+                                record_mcp_conversation(cid, conv_title=conv_title, mount_dir=actual_mount_now)
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
                     elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and redispatch_count < MAX_REDISPATCH_NEW_CONV:
@@ -3266,6 +3551,13 @@ def cmd_run(args) -> int:
             sleep_for = min(poll_sec, max(0.2, deadline_ts - now))
             time.sleep(sleep_for)
     finally:
+        if leased_conv_id and conv_title and not rename_ok:
+            try:
+                with fair_lock("rename-conv-retry", LOCK_PRIORITY_LOW, wait_sec=5.0) as locked_rn:
+                    if locked_rn:
+                        rename_conversation_best_effort(leased_conv_id, conv_title)
+            except Exception:
+                pass
         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
 
 
@@ -3277,8 +3569,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "cleanup-mcp"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model / cleanup-mcp",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -3296,7 +3588,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
     p.add_argument("--all", action="store_true", help="配合 status 使用，显示全部历史任务记录")
-    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model 使用，输出原始 JSON")
+    p.add_argument("--mcp-managed", action="store_true", help="标记当前任务由 MCP 发起并持续记录活跃时间")
+    p.add_argument("--max-idle-hours", type=float, help="配合 cleanup-mcp 使用，超过多少小时未活跃则删除（默认 24）")
+    p.add_argument("--max-idle-sec", type=float, help="配合 cleanup-mcp 使用，超过多少秒未活跃则删除（覆盖 --max-idle-hours）")
+    p.add_argument("--dry-run", action="store_true", help="配合 cleanup-mcp 使用，仅演练不删除")
+    p.add_argument("--json", action="store_true", help="配合 resolve-mount / pool-free / conv-health / rename-conv / read-model / cleanup-mcp 使用，输出原始 JSON")
     return p
 
 
@@ -3344,6 +3640,8 @@ def main() -> int:
         ok, data = try_check_conv_status_nonblocking(args.conv_id)
         print(json.dumps(data, ensure_ascii=False))
         return 0 if ok else 1
+    if args.command == "cleanup-mcp":
+        return cmd_cleanup_mcp(args)
 
     if not args.dir or not args.brief:
         eprint("错误：派活必须同时指定 --dir <项目文件夹> 和 --brief <任务书文件>（或使用子命令 status / check / dump / resolve-mount / connect-folder / setup-roots）。")

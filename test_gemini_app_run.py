@@ -482,6 +482,33 @@ if cmd == "read-model":
     }, ensure_ascii=False))
     sys.exit(0)
 
+if cmd == "list-convs":
+    if os.environ.get("FAKE_GEMINI_NOT_RUNNING") == "1":
+        print(json.dumps({"ok": False, "code": 11, "error": "Gemini.app 未运行", "gemini_running": False}, ensure_ascii=False))
+        sys.exit(11)
+    convs = json.loads(os.environ.get("FAKE_SIDEBAR_CONVS", "[]"))
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"cmd": "list-convs", "count": len(convs)}, ensure_ascii=False) + "\n")
+    print(json.dumps({"ok": True, "code": 0, "gemini_running": True, "conversations": convs}, ensure_ascii=False))
+    sys.exit(0)
+
+if cmd == "delete-conv":
+    cid = arg_val("--conv-id")
+    req_prefix = arg_val("--require-prefix")
+    convs = json.loads(os.environ.get("FAKE_SIDEBAR_CONVS", "[]"))
+    match = next((c for c in convs if c.get("conv_id") == cid), None)
+    with log_file.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"cmd": "delete-conv", "conv_id": cid, "require_prefix": req_prefix}, ensure_ascii=False) + "\n")
+    if not match:
+        print(json.dumps({"ok": False, "code": 13, "conv_id": cid, "conv_found": False, "deleted": False, "error": "not found"}, ensure_ascii=False))
+        sys.exit(13)
+    title = str(match.get("title") or "")
+    if req_prefix and not title.startswith(req_prefix):
+        print(json.dumps({"ok": False, "code": 14, "conv_id": cid, "conv_found": True, "deleted": False, "conv_title": title, "error": "prefix mismatch"}, ensure_ascii=False))
+        sys.exit(14)
+    print(json.dumps({"ok": True, "code": 0, "conv_id": cid, "conv_found": True, "deleted": True, "conv_title": title}, ensure_ascii=False))
+    sys.exit(0)
+
 print(json.dumps({"ok": False, "code": 2, "error": f"unknown cmd {cmd}"}))
 sys.exit(2)
 '''
@@ -3424,6 +3451,126 @@ function run(argv) {
         self.assertEqual(st.get("requested_model_tier"), "strongest", st)
         self.assertFalse(st.get("model_readable"), st)
         self.assertEqual(st.get("model_tier"), "", st)
+
+    def test_mcp_dispatch_prefixes_title_and_tracks_registry(self):
+        """MCP dispatch 自动为对话标题加上 [MCP] 前缀，并持久化记录活跃时间到 mcp_conversations.json。"""
+        mcp_srv = WORK_DIR / "mcp_server.py"
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "GEMINI_APP_RUN_BIN": str(CLI_BIN),
+                "GEMINI_APP_MCP_AUTO_CLEANUP": "0",
+                "FAKE_CONV_ID": "sidebar.conversation.c_mcp001",
+            },
+        )
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(self.child_a), "brief_text": "# 修复登录鉴权超时\n请修复测试\n", "timeout": 1}}},
+        ]
+        p = subprocess.run(
+            [sys.executable, str(mcp_srv)],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        resps = [json.loads(ln) for ln in p.stdout.strip().splitlines() if ln.strip()]
+        self.assertEqual(len(resps), 2, resps)
+        self.assertFalse(resps[1]["result"].get("isError"), resps[1])
+
+        rename_logs = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
+        self.assertEqual(len(rename_logs), 1, rename_logs)
+        self.assertTrue(rename_logs[0]["title"].startswith("[MCP]"), rename_logs[0])
+        self.assertIn("修复登录鉴权超时", rename_logs[0]["title"])
+
+        reg = json.loads((self.state_dir / "mcp_conversations.json").read_text(encoding="utf-8"))
+        entry = reg["conversations"].get("sidebar.conversation.c_mcp001")
+        self.assertIsNotNone(entry, reg)
+        self.assertTrue(entry["conv_title"].startswith("[MCP]"), entry)
+        self.assertGreater(entry["last_active_ts"], 0)
+
+    def test_cleanup_mcp_deletes_only_stale_mcp_conversations_with_prefix_double_check(self):
+        """cleanup-mcp 只删超过保留期且标题严格以 [MCP] 开头的空闲对话，绝不删普通对话、活跃对话或刚发现的未建档对话。"""
+        now = time.time()
+        stale_ts = now - 90000.0
+        fresh_ts = now - 600.0
+
+        (self.state_dir).mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_stale_mcp": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "last_used_ts": stale_ts, "conv_title": "[MCP] 旧任务"},
+                "sidebar.conversation.c_fresh_mcp": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "last_used_ts": fresh_ts, "conv_title": "[MCP] 新任务"},
+                "sidebar.conversation.c_normal_old": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "last_used_ts": stale_ts, "conv_title": "普通手动对话"},
+            }
+        }), encoding="utf-8")
+        (self.state_dir / "mcp_conversations.json").write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_stale_mcp": {"conv_id": "sidebar.conversation.c_stale_mcp", "conv_title": "[MCP] 旧任务", "last_active_ts": stale_ts},
+                "sidebar.conversation.c_fresh_mcp": {"conv_id": "sidebar.conversation.c_fresh_mcp", "conv_title": "[MCP] 新任务", "last_active_ts": fresh_ts},
+                "sidebar.conversation.c_busy_mcp": {"conv_id": "sidebar.conversation.c_busy_mcp", "conv_title": "[MCP] 运行中", "last_active_ts": stale_ts},
+                # 即使历史登记表曾记录过，但用户在侧栏手动改名去掉了 [MCP]，也必须保留不能删
+                "sidebar.conversation.c_normal_old": {"conv_id": "sidebar.conversation.c_normal_old", "conv_title": "[MCP] 曾用名", "last_active_ts": stale_ts},
+            }
+        }), encoding="utf-8")
+
+        sidebar_convs = [
+            {"conv_id": "sidebar.conversation.c_stale_mcp", "title": "[MCP] 旧任务", "sidebar_desc": "[MCP] 旧任务", "busy": False, "needs_attention": False},
+            {"conv_id": "sidebar.conversation.c_fresh_mcp", "title": "[MCP] 新任务", "sidebar_desc": "[MCP] 新任务", "busy": False, "needs_attention": False},
+            {"conv_id": "sidebar.conversation.c_busy_mcp", "title": "[MCP] 运行中", "sidebar_desc": "“[MCP] 运行中”，进行中", "busy": True, "needs_attention": False},
+            {"conv_id": "sidebar.conversation.c_normal_old", "title": "普通手动对话", "sidebar_desc": "普通手动对话", "busy": False, "needs_attention": False},
+            {"conv_id": "sidebar.conversation.c_untracked_mcp", "title": "[MCP] 未建档", "sidebar_desc": "[MCP] 未建档", "busy": False, "needs_attention": False},
+        ]
+
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_SIDEBAR_CONVS": json.dumps(sidebar_convs, ensure_ascii=False)},
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "cleanup-mcp", "--max-idle-hours", "24", "--json"],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        out = json.loads(p.stdout)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual([d["conv_id"] for d in out["deleted"]], ["sidebar.conversation.c_stale_mcp"], out)
+
+        del_logs = [r for r in self._read_logs() if r["cmd"] == "delete-conv"]
+        self.assertEqual(len(del_logs), 1, del_logs)
+        self.assertEqual(del_logs[0]["conv_id"], "sidebar.conversation.c_stale_mcp")
+        self.assertEqual(del_logs[0]["require_prefix"], "[MCP]")
+
+        pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        self.assertNotIn("sidebar.conversation.c_stale_mcp", pool_after["conversations"])
+        self.assertIn("sidebar.conversation.c_fresh_mcp", pool_after["conversations"])
+        self.assertIn("sidebar.conversation.c_normal_old", pool_after["conversations"])
+
+        reg_after = json.loads((self.state_dir / "mcp_conversations.json").read_text(encoding="utf-8"))
+        self.assertNotIn("sidebar.conversation.c_stale_mcp", reg_after["conversations"])
+        self.assertIn("sidebar.conversation.c_untracked_mcp", reg_after["conversations"])
+        self.assertGreater(reg_after["conversations"]["sidebar.conversation.c_busy_mcp"]["last_active_ts"], stale_ts)
+
+    def test_ax_helper_delete_fixture_prefix_menu_and_confirm(self):
+        """验证真实 Swift ax_helper 的删除菜单、确认弹窗按钮和 [MCP] 前缀校验规则。"""
+        if not HELPER_BIN.exists():
+            self.skipTest("gemini-ax-helper binary not compiled")
+        cases = [
+            (["--mode", "menu-item", "--title", "删除"], True),
+            (["--mode", "menu-item", "--title", "Delete"], True),
+            (["--mode", "menu-item", "--title", "Delete all"], False),
+            (["--mode", "confirm", "--title", "删除", "--enabled", "1"], True),
+            (["--mode", "confirm", "--id", "tab_stop_Delete", "--enabled", "1"], True),
+            (["--mode", "confirm", "--title", "取消", "--enabled", "1"], False),
+            (["--mode", "prefix-check", "--desc", "[MCP] 登录修复", "--prefix", "[MCP]"], True),
+            (["--mode", "prefix-check", "--desc", "“[MCP] 登录修复”，进行中", "--prefix", "[MCP]"], True),
+            (["--mode", "prefix-check", "--desc", "普通对话 [MCP]", "--prefix", "[MCP]"], False),
+        ]
+        for flags, expect in cases:
+            p = subprocess.run([str(HELPER_BIN), "self-test-delete-fixture", *flags], capture_output=True, text=True, timeout=5)
+            self.assertEqual(p.returncode, 0, (flags, p.stdout, p.stderr))
+            data = json.loads(p.stdout)
+            self.assertEqual(data.get("deleted"), expect, (flags, data))
 
 
 if __name__ == "__main__":

@@ -5,16 +5,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_BIN = SCRIPT_DIR / "gemini-app-run"
 CLI_BIN = Path(os.environ.get("GEMINI_APP_RUN_BIN") or (str(_DEFAULT_BIN) if _DEFAULT_BIN.exists() else (shutil.which("gemini-app-run") or str(_DEFAULT_BIN))))
 STATE_DIR = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
+MCP_CONV_PREFIX = "[MCP]"
+MAX_CONV_TITLE_CHARS = 28
+AUTO_CLEANUP_INTERVAL_SEC = 3600.0
 
 _STANDARD_PATHS = [
     "/opt/homebrew/bin",
@@ -49,6 +54,7 @@ TOOLS = [
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
+                "title": {"type": "string", "description": "可选对话标题（自动确保以 [MCP] 开头）"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
             },
             "required": ["dir", "brief_text"],
@@ -95,15 +101,74 @@ def _find_conv_id_for_result(result_path: str) -> str:
     return ""
 
 
-def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: str = "") -> dict:
+def _format_mcp_conv_title(project_dir: str, brief_text: str, explicit_title: str = "") -> str:
+    """构造以 [MCP] 开头的侧栏会话标题，严格不超过 28 字。"""
+    raw = " ".join(str(explicit_title or "").split()).strip()
+    if raw:
+        if raw.startswith(MCP_CONV_PREFIX):
+            return raw[:MAX_CONV_TITLE_CHARS]
+        return f"{MCP_CONV_PREFIX} {raw}"[:MAX_CONV_TITLE_CHARS]
+
+    summary = ""
+    for line in str(brief_text or "").splitlines():
+        cleaned = re.sub(r"^(?:[#>*\-\s]+|\[重\]\s*|\[方案\]\s*)+", "", line).strip()
+        if cleaned:
+            summary = " ".join(cleaned.split())
+            break
+    if not summary:
+        summary = Path(project_dir).name or "任务"
+    return f"{MCP_CONV_PREFIX} {summary}"[:MAX_CONV_TITLE_CHARS]
+
+
+def _mcp_registry_path() -> Path:
+    if os.environ.get("GEMINI_APP_RUN_STATE_DIR", "").strip():
+        return Path(os.environ["GEMINI_APP_RUN_STATE_DIR"]) / "mcp_conversations.json"
+    return Path.home() / ".local" / "state" / "geminidock" / "mcp_conversations.json"
+
+
+def _maybe_trigger_stale_mcp_cleanup():
+    """后台节流触发过期 [MCP] 对话清理（每小时最多一次），不阻塞当前 MCP 调用。"""
+    if os.environ.get("GEMINI_APP_MCP_AUTO_CLEANUP", "1").strip() in ("0", "false", "no"):
+        return
+    if not CLI_BIN.exists():
+        return
+    reg_path = _mcp_registry_path()
+    last_ts = 0.0
+    if reg_path.is_file():
+        try:
+            data = json.loads(reg_path.read_text(encoding="utf-8"))
+            last_ts = float(data.get("last_cleanup_ts") or 0.0)
+        except Exception:
+            last_ts = 0.0
+    if time.time() - last_ts < AUTO_CLEANUP_INTERVAL_SEC:
+        return
+    try:
+        subprocess.Popen(
+            [str(CLI_BIN), "cleanup-mcp"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+            env=_subprocess_env(),
+        )
+    except OSError:
+        pass
+
+
+def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: str = "", title: str = "") -> dict:
+    _maybe_trigger_stale_mcp_cleanup()
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="mcp-brief-", delete=False, encoding="utf-8") as tf:
         tf.write(brief_text)
         brief_path = tf.name
     try:
-        cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", brief_path, "--timeout", str(timeout)]
+        cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", brief_path, "--timeout", str(timeout), "--mcp-managed"]
         if conv_id:
             cmd.extend(["--conv-id", conv_id])
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env())
+        else:
+            cmd.extend(["--conv-title", _format_mcp_conv_title(project_dir, brief_text, title)])
+        env = _subprocess_env()
+        env["GEMINI_APP_MCP_MANAGED"] = "1"
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             return {"isError": True, "content": [{"type": "text", "text": f"执行失败 (exit {proc.returncode}): {err}"}]}
@@ -126,6 +191,7 @@ def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: st
 
 
 def _run_status(show_all: bool = False) -> dict:
+    _maybe_trigger_stale_mcp_cleanup()
     cmd = [str(CLI_BIN), "status"]
     if show_all:
         cmd.append("--all")
@@ -163,7 +229,7 @@ def handle_request(req: dict) -> dict | None:
         name = params.get("name")
         args = params.get("arguments") or {}
         if name == "dispatch":
-            res = _run_dispatch(args["dir"], args["brief_text"], float(args.get("timeout", 15)))
+            res = _run_dispatch(args["dir"], args["brief_text"], float(args.get("timeout", 15)), title=str(args.get("title") or ""))
         elif name == "followup":
             res = _run_dispatch(args["dir"], args["text"], float(args.get("timeout", 15)), conv_id=args["conv_id"])
         elif name == "status":
