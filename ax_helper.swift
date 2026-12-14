@@ -1913,11 +1913,21 @@ func extractSidebarConversationTitle(_ rawDesc: String, fallbackTitle: String = 
     let raw = rawDesc.trimmingCharacters(in: .whitespacesAndNewlines)
     let source = raw.isEmpty ? fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines) : raw
     if source.isEmpty { return "" }
-    if isSidebarItemBusyOrNeedsAttention(source) {
-        let quotePairs: [(String, String)] = [("“", "”"), ("\"", "\"")]
-        for (openQ, closeQ) in quotePairs {
-            if source.hasPrefix(openQ),
-               let closeRange = source.range(of: closeQ, options: .backwards, range: source.index(after: source.startIndex)..<source.endIndex) {
+    let statusSuffixes = [
+        "进行中", "正在", "需要注意", "准备就绪", "已完成", "已停止",
+        "in progress", "running", "needs attention", "ready", "completed", "stopped",
+    ]
+    let quotePairs: [(String, String)] = [("“", "”"), ("\"", "\"")]
+    for (openQ, closeQ) in quotePairs {
+        if source.hasPrefix(openQ),
+           let closeRange = source.range(of: closeQ, options: .backwards, range: source.index(after: source.startIndex)..<source.endIndex) {
+            let tail = String(source[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanTail = tail.trimmingCharacters(in: CharacterSet(charactersIn: "，, ")).lowercased()
+            let hasStatusTail = !cleanTail.isEmpty && (
+                isSidebarItemBusyOrNeedsAttention(tail) ||
+                statusSuffixes.contains { cleanTail.hasPrefix($0) }
+            )
+            if hasStatusTail {
                 let inner = String(source[source.index(after: source.startIndex)..<closeRange.lowerBound])
                 return inner.trimmingCharacters(in: .whitespacesAndNewlines)
             }

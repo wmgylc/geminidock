@@ -3584,6 +3584,8 @@ function run(argv) {
             (["--mode", "confirm", "--title", "取消", "--enabled", "1"], False),
             (["--mode", "prefix-check", "--desc", "[MCP] 登录修复", "--prefix", "[MCP]"], True),
             (["--mode", "prefix-check", "--desc", "“[MCP] 登录修复”，进行中", "--prefix", "[MCP]"], True),
+            (["--mode", "prefix-check", "--desc", "“[MCP] 登录修复”，准备就绪", "--prefix", "[MCP]"], True),
+            (["--mode", "prefix-check", "--desc", '"[MCP] login fix", ready', "--prefix", "[MCP]"], True),
             (["--mode", "prefix-check", "--desc", "普通对话 [MCP]", "--prefix", "[MCP]"], False),
         ]
         for flags, expect in cases:
