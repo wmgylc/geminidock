@@ -977,6 +977,32 @@ func isSidebarItemMaterialized(_ el: AXUIElement) -> Bool {
     return frame.size.width > 0 && frame.size.height > 0
 }
 
+/// 纯函数：生成侧边栏滚动位置序列；当当前不在顶部时优先回到 0.0 向上扫描，再向下扫到底部，避免顶部新会话被尾部历史拖超时。
+func buildSidebarScrollTargets(
+    origPos: Double,
+    step: Double = kSidebarScrollStep,
+    maxSteps: Int = kSidebarMaxScrollSteps
+) -> [Double] {
+    var targets: [Double] = []
+    let safeStep = max(0.01, step)
+    if origPos > 0.0 && targets.count < maxSteps {
+        var topPos = 0.0
+        while topPos < origPos && targets.count < maxSteps {
+            targets.append(topPos)
+            topPos += safeStep
+        }
+    }
+    var pos = origPos + safeStep
+    while pos < 1.0 && targets.count < maxSteps {
+        targets.append(pos)
+        pos += safeStep
+    }
+    if origPos < 1.0 && targets.count < maxSteps {
+        targets.append(1.0)
+    }
+    return targets
+}
+
 /// 在侧边栏查找目标会话：先查当前可视区；找不到时用 AXVerticalScrollBar 逐屏扫描（绝不截屏、不抢焦点、不切前台）。
 /// 调用方结束操作后须调用 restoreSidebarScrollPosition 还原滚动位置。
 func findSidebarConversationWithScroll(
@@ -996,23 +1022,7 @@ func findSidebarConversationWithScroll(
         return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
     }
 
-    // 生成全量扫描位置序列：先从当前位置向下到底，再从顶部回到当前位置，覆盖 [0.0, 1.0] 全范围
-    var targets: [Double] = []
-    var pos = origPos + kSidebarScrollStep
-    while pos < 1.0 && targets.count < kSidebarMaxScrollSteps {
-        targets.append(pos)
-        pos += kSidebarScrollStep
-    }
-    if origPos < 1.0 && targets.count < kSidebarMaxScrollSteps {
-        targets.append(1.0)
-    }
-    if origPos > 0.0 && targets.count < kSidebarMaxScrollSteps {
-        var topPos = 0.0
-        while topPos < origPos && targets.count < kSidebarMaxScrollSteps {
-            targets.append(topPos)
-            topPos += kSidebarScrollStep
-        }
-    }
+    let targets = buildSidebarScrollTargets(origPos: origPos)
 
     var didScroll = false
     for target in targets {
@@ -2307,6 +2317,7 @@ if cmd == "self-test-rename-fixture" {
     var btnTitle = ""
     var btnDesc = ""
     var btnEnabled: Bool? = nil
+    var scrollPos: Double = 0.0
     var i = 1
     while i < args.count {
         if args[i] == "--mode", i + 1 < args.count {
@@ -2329,9 +2340,16 @@ if cmd == "self-test-rename-fixture" {
             btnDesc = args[i + 1]; i += 2
         } else if args[i] == "--enabled", i + 1 < args.count {
             btnEnabled = (args[i + 1] == "1" || args[i + 1] == "true"); i += 2
+        } else if args[i] == "--scroll-pos", i + 1 < args.count {
+            scrollPos = Double(args[i + 1]) ?? 0.0; i += 2
         } else {
             i += 1
         }
+    }
+    if mode == "scroll-targets" {
+        let targets = buildSidebarScrollTargets(origPos: scrollPos)
+        let formatted = targets.map { String(format: "%.3f", $0) }.joined(separator: ",")
+        emitAndExit(JSONResult(ok: true, code: 0, message: formatted))
     }
     let matched: Bool
     if mode == "menu" {
@@ -2617,7 +2635,7 @@ if cmd == "prepare-pool-slot" {
     if !conn.ok {
         emitAndExit(JSONResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", target_dir: absDir, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
-    let initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
+    let initPrompt = "[MCP] 复用槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
     let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
     if !sent.ok {
         emitAndExit(JSONResult(ok: false, code: 14, error: sent.error ?? "初始化槽位发送失败", mount_dir: bestRoot, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))

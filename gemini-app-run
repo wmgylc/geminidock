@@ -152,8 +152,8 @@ EXTEND_ACTIVE_WINDOW_SEC = 600.0
 RESERVE_SECONDS = 2 * 60 * 60
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
-# 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
-RENAME_HELPER_TIMEOUT_SEC = 10.0
+# 依据: 侧栏有 150+ 会话时需兼容滚动定位与菜单弹出，20 秒上限可避免误超时且失败不拖慢派发
+RENAME_HELPER_TIMEOUT_SEC = 20.0
 # 侧栏编号取运行目录名生成的 4 位短号
 APP_TAG_LEN = 4
 # 依据: 任务书约定仍在产出时每次自动延长 30 分钟(1800 秒)
@@ -1513,6 +1513,12 @@ def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
     return f"{clean_line}·{clean_brief}{suffix}"[:MAX_CONV_TITLE_CHARS]
 
 
+def build_pool_slot_title(mount_dir: str) -> str:
+    """构造预建复用槽位默认标题，确保以 [MCP] 开头且不超过 28 字。"""
+    name = Path(mount_dir).name or "默认"
+    return f"{MCP_CONV_PREFIX} 空闲槽位·{name}"[:MAX_CONV_TITLE_CHARS]
+
+
 def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool, str]:
     """调用 helper 给侧栏会话改名；失败只记警告、不抛异常、不影响派活。"""
     cid = (conv_id or "").strip()
@@ -2556,17 +2562,22 @@ def cmd_prepare_pool(args) -> int:
                 if cid and slot_idle_ready is False:
                     slot_idle_ready = wait_prepared_slot_idle(cid, max_wait_sec=15.0)
                 if cid:
+                    mount_canon = os.path.realpath(mount_dir)
+                    slot_title = build_pool_slot_title(mount_canon)
+                    rename_conversation_best_effort(cid, slot_title)
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
                     pool.setdefault("conversations", {})[cid] = {
-                        "mount_dir": os.path.realpath(mount_dir),
+                        "mount_dir": mount_canon,
                         "status": "idle",
                         "busy_pid": 0,
                         "task_id": "",
                         "turns": 0,
                         "last_used_ts": time.time(),
+                        "conv_title": slot_title,
                     }
                     save_pool(pool)
+                    record_mcp_conversation(cid, conv_title=slot_title, mount_dir=mount_canon)
                 created += 1
                 suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
                 print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")

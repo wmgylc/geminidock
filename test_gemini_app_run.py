@@ -3961,6 +3961,42 @@ function run(argv) {
         finally:
             mod.run_helper_json = orig
 
+    def test_prepare_pool_renames_slot_with_mcp_prefix_and_registers_it(self):
+        """prepare-pool 建槽后应立刻重命名为 [MCP] 空闲槽位并写入 conv_pool 与 mcp_conversations。"""
+        env = self._base_env(connected=[self.parent_a])
+        p = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--count", "1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        rename_logs = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
+        self.assertEqual(len(rename_logs), 1, rename_logs)
+        expected_prefix = "[MCP] 空闲槽位·"
+        self.assertTrue(rename_logs[0]["title"].startswith(expected_prefix), rename_logs[0])
+        self.assertLessEqual(len(rename_logs[0]["title"]), 28)
+
+        pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        entry = pool["conversations"]["sidebar.conversation.c_pool001"]
+        self.assertEqual(entry.get("conv_title"), rename_logs[0]["title"])
+
+        reg = json.loads((self.state_dir / "mcp_conversations.json").read_text(encoding="utf-8"))
+        self.assertIn("sidebar.conversation.c_pool001", reg["conversations"])
+        self.assertEqual(reg["conversations"]["sidebar.conversation.c_pool001"]["conv_title"], rename_logs[0]["title"])
+
+    def test_native_helper_scroll_targets_prioritize_top_when_scrolled_down(self):
+        """原生 helper 在侧栏已向下滚动时应优先回到顶部 0.000 扫描，避免顶部新会话被历史列表拖超时。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        r = subprocess.run(
+            [str(HELPER_BIN), "self-test-rename-fixture", "--mode", "scroll-targets", "--scroll-pos", "0.056"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        data = json.loads(r.stdout.strip())
+        targets = [float(x) for x in data["message"].split(",") if x]
+        self.assertTrue(targets, data)
+        self.assertEqual(targets[0], 0.0, targets)
+        self.assertIn(1.0, targets)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
