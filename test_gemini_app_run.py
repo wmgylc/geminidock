@@ -109,6 +109,7 @@ if cmd == "dispatch":
         "dir": target,
         "mount_dir": mount,
         "prompt": prompt,
+        "model": arg_val("--model"),
         "allow_open_panel": allow_open,
         "allow_folder_menu": allow_folder_menu,
         "preferred_convs": preferred_convs,
@@ -132,7 +133,7 @@ if cmd == "dispatch":
         print(json.dumps({
             "ok": False,
             "code": fcode,
-            "error": f"模拟派发发送失败(call={dispatch_cnt}, code={fcode})",
+            "error": f"模拟派发发送失败(call={dispatch_cnt}, code={fcode})" + ("（MAYBE_SENT）" if os.environ.get("FAKE_DISPATCH_FAIL_MAYBE_SENT") == "1" else ""),
             "dispatch_mode": "new_menu" if (not preferred_convs and allow_folder_menu) else "reuse",
         }, ensure_ascii=False))
         sys.exit(fcode)
@@ -145,6 +146,30 @@ if cmd == "dispatch":
             "code": 13,
             "error": "all pool slots busy",
             "pool_all_busy": True,
+        }, ensure_ascii=False))
+        sys.exit(13)
+
+    if os.environ.get("FAKE_POOL_BUSY_ALWAYS") == "1":
+        clear_pids_path = os.environ.get("FAKE_CLEAR_PIDS_ON_DISPATCH", "").strip()
+        if clear_pids_path:
+            Path(clear_pids_path).write_text("", encoding="utf-8")
+        print(json.dumps({
+            "ok": False,
+            "code": 13,
+            "error": "all pool slots busy",
+            "pool_all_busy": True,
+        }, ensure_ascii=False))
+        sys.exit(13)
+
+    fake_invalid_convs_raw = os.environ.get("FAKE_DISPATCH_INVALID_CONVS", "").strip()
+    if fake_invalid_convs_raw:
+        print(json.dumps({
+            "ok": False,
+            "code": 13,
+            "error": "已登记槽位目录不匹配",
+            "dispatch_mode": "reuse_failed",
+            "pool_all_busy": False,
+            "invalid_convs": json.loads(fake_invalid_convs_raw),
         }, ensure_ascii=False))
         sys.exit(13)
 
@@ -205,7 +230,8 @@ if cmd == "dispatch":
         sys.exit(0)
 
     conv_id = preferred_convs[0] if (simulate_new_menu and preferred_convs) else os.environ.get("FAKE_CONV_ID", "sidebar.conversation.c_fake001")
-    print(json.dumps({
+    req_model = arg_val("--model")
+    dispatch_out = {
         "ok": True,
         "code": 0,
         "folder_mode": mode,
@@ -216,7 +242,12 @@ if cmd == "dispatch":
         "backup_skipped": backup_skipped,
         "conv_id": conv_id,
         "dispatch_mode": "reuse",
-    }, ensure_ascii=False))
+    }
+    if req_model:
+        dispatch_out["model_tier"] = req_model
+        dispatch_out["model_readable"] = True
+        dispatch_out["model_changed"] = True
+    print(json.dumps(dispatch_out, ensure_ascii=False))
     sys.exit(0)
 
 if cmd == "prepare-pool-slot":
@@ -309,6 +340,7 @@ if cmd == "conv-status":
     print(json.dumps({
         "ok": True,
         "code": 0,
+        "gemini_running": True,
         "conv_id": cid,
         "conv_found": conv_found,
         "in_progress": in_progress,
@@ -343,6 +375,7 @@ if cmd == "continue-conv":
             "conv_id": cid,
             "mount_dir": mount,
             "prompt": prompt,
+            "model": arg_val("--model"),
             "call": cnt,
             "press_err": press_err,
             "already_selected": already_selected,
@@ -377,6 +410,28 @@ if cmd == "continue-conv":
             "sidebar_scroll_after": scroll_after,
         }, ensure_ascii=False))
         sys.exit(14)
+    if os.environ.get("FAKE_CONTINUE_MAYBE_SENT") == "1":
+        print(json.dumps({
+            "ok": False,
+            "code": 14,
+            "error": "后台点击发送按钮后输入框未清空，任务可能已发出（MAYBE_SENT），为避免重复发送不再重试",
+            "mount_dir": mount,
+            "conv_id": cid,
+            "conv_found": True,
+            "continued": False,
+        }, ensure_ascii=False))
+        sys.exit(14)
+    if os.environ.get("FAKE_CONTINUE_MOUNT_MISMATCH") == "1":
+        print(json.dumps({
+            "ok": False,
+            "code": 13,
+            "error": f"防串话护栏拦截：会话 {cid} 正文未包含本件挂载路径 {mount} 或目录标签不匹配，拒绝发送续跑提示",
+            "mount_dir": mount,
+            "conv_id": cid,
+            "conv_found": True,
+            "continued": False,
+        }, ensure_ascii=False))
+        sys.exit(13)
     done_on = int(os.environ.get("FAKE_CONTINUE_DONE_ON_CALL", "0"))
     if done_on > 0 and cnt >= done_on and os.environ.get("FAKE_CONTINUE_RESULT_DIR"):
         base_dir = Path(os.environ["FAKE_CONTINUE_RESULT_DIR"])
@@ -396,6 +451,7 @@ if cmd == "continue-conv":
     print(json.dumps({
         "ok": True,
         "code": 0,
+        "gemini_running": True,
         "conv_id": cid,
         "mount_dir": mount,
         "conv_found": True,
@@ -417,6 +473,7 @@ if cmd == "click-stop" and os.environ.get("FAKE_CLICK_STOP_UNSUPPORTED") != "1":
     print(json.dumps({
         "ok": True,
         "code": 0,
+        "gemini_running": True,
         "conv_id": cid,
         "conv_found": True,
         "in_progress": False,
@@ -433,6 +490,7 @@ if cmd == "stop-conv":
     print(json.dumps({
         "ok": True,
         "code": 0,
+        "gemini_running": True,
         "conv_id": cid,
         "conv_found": True,
         "in_progress": False,
@@ -460,6 +518,7 @@ if cmd == "rename-conv":
     print(json.dumps({
         "ok": True,
         "code": 0,
+        "gemini_running": True,
         "conv_id": cid,
         "conv_found": True,
         "renamed": True,
@@ -1046,7 +1105,10 @@ function run(argv) {
         """当池内槽位全忙（pool_all_busy=true）时，派活循环自动等待并重试成功。"""
         env = self._base_env(
             connected=[self.parent_a],
-            extra={"FAKE_POOL_BUSY_ONCE": "1"},
+            extra={
+                "FAKE_POOL_BUSY_ONCE": "1",
+                "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.2",
+            },
         )
         p = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
@@ -1321,6 +1383,8 @@ function run(argv) {
         self.assertIn("selectReusableMountedConversation", code_only, "ax_helper.swift 需支持零弹窗复用已挂载会话")
         self.assertIn("captureDesktopSnapshot", code_only, "ax_helper.swift 需在文件夹菜单建槽前拍摄桌面快照")
         self.assertIn("restoreDesktopAfterFolderMenu", code_only, "ax_helper.swift 需在文件夹菜单建槽后恢复桌面")
+        self.assertIn("findSplitGroupPanes", code_only, "ax_helper.swift 需过滤 AXSplitter 定位侧栏与内容容器")
+        self.assertIn('"AXSplitter"', code_only, "ax_helper.swift 需显式过滤 AXSplitter")
 
         # 校验顶层常量旁带 依据: / 实测: / 未验证: 标注
         const_lines = [
@@ -1945,6 +2009,72 @@ function run(argv) {
         self.assertEqual(st.get("status"), "failed")
         self.assertEqual(st.get("exit_code"), 16)
         self.assertEqual(st.get("redispatch_count"), 1)
+
+    def _seed_pool_with_conv(self, cid):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount = str(self.parent_a.resolve())
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                cid: {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+    def test_continue_maybe_sent_never_redispatches_new_conv(self):
+        """续跑提示发送后未确认但可能已发出（MAYBE_SENT）⇒ 按已续跑计数，不累计失败、不改开新对话重派。"""
+        old_cid = "sidebar.conversation.c_maybe001"
+        self._seed_pool_with_conv(old_cid)
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": old_cid,
+                "FAKE_INITIAL_PARTIAL_RESULT": "第一段已完成，未写 DONE\n",
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+                "FAKE_CONTINUE_MAYBE_SENT": "1",
+                "FAKE_SIMULATE_NEW_MENU": "1",
+                "FAKE_REDISPATCH_DONE": "1",
+                "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+            },
+        )
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        logs = self._read_logs()
+        self.assertEqual(len([e for e in logs if e.get("cmd") == "dispatch"]), 1, (proc.stderr, logs))
+        self.assertGreaterEqual(len([e for e in logs if e.get("cmd") == "continue-conv"]), 1, logs)
+        self.assertNotEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("redispatch_count", 0), 0)
+        self.assertIn("可能已在会话", proc.stderr)
+
+    def test_dispatch_maybe_sent_does_not_redispatch_new_conv(self):
+        """首次派发发送后未确认但可能已发出（MAYBE_SENT）⇒ 不改开新对话重派，直接以 14 交回，避免同一任务进两个对话。"""
+        self._seed_pool_with_conv("sidebar.conversation.c_maybe002")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_ID": "sidebar.conversation.c_maybe002",
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+                "FAKE_DISPATCH_FAIL_ON_CALLS": json.dumps([1]),
+                "FAKE_DISPATCH_FAIL_CODE": "14",
+                "FAKE_DISPATCH_FAIL_MAYBE_SENT": "1",
+                "FAKE_SIMULATE_NEW_MENU": "1",
+            },
+        )
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "0.5", "--poll", "0.2"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 14, (proc.stdout, proc.stderr))
+        logs = self._read_logs()
+        self.assertEqual(len([e for e in logs if e.get("cmd") == "dispatch"]), 1, logs)
 
     def test_followup_same_conv_succeeds(self):
         """追问(--conv-id)校验健康后在同一对话发送追问并产出新 result.md。"""
@@ -3605,6 +3735,231 @@ function run(argv) {
             self.assertIn("严禁启动异步后台子 Agent", p2)
             self.assertIn("严禁启动异步后台子 Agent", p3)
             self.assertIn("恢复的写入工具", p3)
+
+    def test_precheck_skips_ghost_conv_not_found_when_gemini_running(self):
+        """候选复用会话在 Gemini 运行中但侧边栏已不存在(conv_found=False)时，预检应跳过并排除该幽灵槽位。"""
+        mount = os.path.realpath(str(self.parent_a))
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                "sidebar.conversation.c_ghost": {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": True, "last_outcome": "done",
+                },
+                "sidebar.conversation.c_alive": {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 1, "last_used_ts": 101.0, "last_done": True, "last_outcome": "done",
+                },
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({
+                    "sidebar.conversation.c_ghost": "not_found",
+                    "sidebar.conversation.c_alive": "idle",
+                }),
+                "FAKE_CONV_ID": "sidebar.conversation.c_alive",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertIn("sidebar.conversation.c_ghost", dispatches[0]["excluded_convs"])
+        self.assertEqual(dispatches[0]["preferred_convs"], ["sidebar.conversation.c_alive"])
+
+    def test_codex_setup_and_example_include_long_tool_timeout(self):
+        """Codex MCP 配置模板与 setup-agent.sh 应包含 tool_timeout_sec = 3600，避免长任务 60s 超时断开。"""
+        repo_root = Path(__file__).resolve().parent
+        example_toml = (repo_root / "examples" / "codex-config.toml").read_text(encoding="utf-8")
+        setup_sh = (repo_root / "scripts" / "setup-agent.sh").read_text(encoding="utf-8")
+        self.assertIn("tool_timeout_sec = 3600", example_toml)
+        self.assertIn("tool_timeout_sec = 3600", setup_sh)
+
+    def test_explicit_model_flag_passed_to_dispatch_and_recorded_in_state(self):
+        """显式传 --model 时应透传给 helper dispatch 并记录实际生效的 model_tier。"""
+        env = self._base_env(connected=[self.parent_a])
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--model", "Neon", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertEqual(dispatches[0].get("model"), "Neon")
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("requested_model_tier"), "Neon", st)
+        self.assertEqual(st.get("model_tier"), "Neon", st)
+        self.assertTrue(st.get("model_readable"), st)
+
+    def test_default_model_env_var_and_cli_override_precedence(self):
+        """GEMINI_APP_DEFAULT_MODEL 在未传 --model 时生效，显式 --model 优先级高于环境变量。"""
+        env = self._base_env(connected=[self.parent_a])
+        env["GEMINI_APP_DEFAULT_MODEL"] = "Neon"
+        p1 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        p2 = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--model", "Hydrogen", "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual([d.get("model") for d in dispatches], ["Neon", "Hydrogen"])
+
+    def test_mcp_server_exposes_and_forwards_optional_model_param(self):
+        """mcp_server.py 保持三工具列表不变，并在 dispatch/followup 上暴露可选 model 参数。"""
+        mcp_script = Path(__file__).resolve().parent / "mcp_server.py"
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ]
+        proc = subprocess.run(
+            [sys.executable, str(mcp_script)],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        resps = [json.loads(ln) for ln in proc.stdout.strip().splitlines()]
+        tools = resps[1]["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["dispatch", "followup", "status"])
+        for t in tools:
+            if t["name"] in ("dispatch", "followup"):
+                self.assertIn("model", t["inputSchema"]["properties"])
+                self.assertNotIn("model", t["inputSchema"]["required"])
+
+    def test_pool_all_busy_stops_after_max_retries(self):
+        """Issue #10: 连续 pool_all_busy 达到最大重试上限后应快速退出 13，避免死循环高频扫侧边栏。"""
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "2",
+                "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.1",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "2", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 3, f"首轮 1 次 + 最多重试 2 次 = 3 次：{dispatches}")
+        self.assertIn("已停止重试", p.stderr)
+
+    def test_pool_all_busy_aborts_when_gemini_app_manually_closed(self):
+        """Issue #10: 重试期间检测到 Gemini.app 被手动关闭，立即退出 13，不再强行拉起客户端。"""
+        pids_file = self.root / "fake_gemini_pids.txt"
+        pids_file.write_text("99999\n", encoding="utf-8")
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_POOL_BUSY_ALWAYS": "1",
+                "GEMINI_APP_RUN_FAKE_PIDS_FILE": str(pids_file),
+                "FAKE_CLEAR_PIDS_ON_DISPATCH": str(pids_file),
+                "GEMINI_APP_MAX_POOL_BUSY_RETRIES": "5",
+                "GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS": "0.5",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "2", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, f"手动关闭后不应再发起第 2 次派发：{dispatches}")
+        self.assertIn("已被手动关闭", p.stderr)
+
+    def test_invalid_convs_marked_dirty_in_pool_and_excluded(self):
+        """Issue #10: ax_helper 返回 invalid_convs 时立即在 conv_pool.json 标脏并快速退出 13。"""
+        bad_cid = "sidebar.conversation.c_bad_mount01"
+        self._seed_pool_with_conv(bad_cid)
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({bad_cid: "idle"}),
+                "FAKE_DISPATCH_INVALID_CONVS": json.dumps([bad_cid]),
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        entry = pool_after["conversations"][bad_cid]
+        self.assertIs(entry.get("last_done"), False, entry)
+        self.assertEqual(entry.get("last_outcome"), "mount_mismatch", entry)
+
+    def test_followup_mount_mismatch_marks_slot_dirty_in_pool(self):
+        """Issue #10: followup 命中防串话护栏目录不匹配时，顺手把该槽位在池中标脏，避免后续 dispatch 反复扫。"""
+        bad_cid = "sidebar.conversation.c_bad_fu01"
+        self._seed_pool_with_conv(bad_cid)
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_STATUS_BY_ID": json.dumps({bad_cid: "idle"}),
+                "FAKE_CONTINUE_MOUNT_MISMATCH": "1",
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--conv-id", bad_cid, "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p.returncode, 13, (p.stdout, p.stderr))
+        pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        entry = pool_after["conversations"][bad_cid]
+        self.assertIs(entry.get("last_done"), False, entry)
+        self.assertEqual(entry.get("last_outcome"), "mount_mismatch", entry)
+
+    def test_check_reports_screen_locked_and_display_asleep(self):
+        """cmd_check 应在屏幕锁屏或显示器息屏时明确提示对应状态。"""
+        import io
+        from contextlib import redirect_stdout
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("gemini_app_run_cov_check", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        orig = mod.run_helper_json
+        try:
+            mod.run_helper_json = lambda _args: (0, {
+                "ok": True,
+                "message": "锁屏提示",
+                "gemini_running": True,
+                "connected_folders": [],
+                "screen_locked": True,
+                "display_asleep": False,
+            })
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.cmd_check(None)
+            self.assertEqual(rc, 0)
+            self.assertIn("已锁屏", buf.getvalue())
+
+            mod.run_helper_json = lambda _args: (0, {
+                "ok": True,
+                "message": "息屏提示",
+                "gemini_running": True,
+                "connected_folders": [],
+                "screen_locked": False,
+                "display_asleep": True,
+            })
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = mod.cmd_check(None)
+            self.assertEqual(rc2, 0)
+            self.assertIn("显示器息屏", buf2.getvalue())
+        finally:
+            mod.run_helper_json = orig
 
 
 if __name__ == "__main__":

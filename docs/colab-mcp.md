@@ -1,40 +1,30 @@
-# Google Colab GPU 算力扩展指南（`colab-mcp`）
+# Google Colab 无头 GPU 算力扩展指南（`google-colab-cli` + `colab-mcp`）
 
 [← 返回中文 README](../README.md) | [English README](../README.en.md)
 
-本扩展基于 Google 官方开源的 **[googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp)**，配合 GeminiDock 零依赖桥接层 [colab_mcp_bridge.py](../colab_mcp_bridge.py) 与一键安装脚本 [setup-colab.sh](../setup-colab.sh)，让 **Antigravity**、**Codex（CLI 与 ChatGPT 桌面端）**、**Claude Code**、**Cursor** 等本地宿主 Agent 可以把重算力 Python / GPU / TPU 任务卸载到 Google Colab Notebook 运行。
+本扩展在同一套 MCP 服务（[colab_mcp_bridge.py](../colab_mcp_bridge.py)）中整合了 Google 官方的两个 Colab 工具，支持**无头 GPU 模式（默认推荐）**与**浏览器 Notebook 模式（可选保留）**：
+
+- **无头 GPU 模式（推荐）**：基于 Google 官方 **[googlecolab/google-colab-cli](https://github.com/googlecolab/google-colab-cli)**，首次在终端完成一次 OAuth 授权并存入系统钥匙串（Keyring）后，**全程纯后台运行、无需开浏览器标签页**，直接按需申请 CPU / GPU（`T4`、`L4`、`G4`、`A100`、`H100`）或 TPU（`V5E1`、`V6E1`）执行脚本并自动释放算力。
+- **浏览器 Notebook 模式**：基于 Google 官方 **[googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp)**，适合需要在网页端可视化编辑 `.ipynb` 并实时看图表输出的场景。
 
 ---
 
 ## 1. 定位与合规红线
 
 > [!IMPORTANT]
-> **本扩展定位为「交互式 Colab GPU 算力节点」，不提供也不支持把 Colab 当作常驻公网 LLM API 反代。**
+> **本扩展仅用于交互式或批处理算力计算，不提供也不支持把 Colab 当作常驻公网 LLM API 反代。**
 
 | 推荐场景（合规且高效） | 不建议 / 禁止场景（违反 Colab 条款） |
 | :--- | :--- |
 | 需要 NVIDIA GPU / TPU 的 PyTorch / JAX 训练、微调、推理评测 | 用 ngrok / cloudflared 把 Ollama / vLLM 暴露成对外常驻 API |
 | 大体量 Python 数据分析、图表绘制、特征工程 | 编写绕过空闲断开的保活脚本（keep-alive / 模拟点击） |
-| 批量 ASR 语音转写、OCR、音视频处理与模型 Benchmark | 挖矿或与交互式 Notebook 无关的常驻后台代理服务 |
+| 批量 ASR 语音转写、OCR、音视频处理与模型 Benchmark | 挖矿或与计算任务无关的常驻后台代理服务 |
 
 此外，`setup-colab.sh` 不依赖 `/Applications/Gemini.app` 或 macOS 辅助功能权限，除 Apple Silicon Mac 外，在 **Intel Mac** 与 **Linux** 上同样可以单独运行。
 
 ---
 
-## 2. 相比直连原始 `uvx colab-mcp`，桥接层解决了哪 3 个坑？
-
-1. **解决 GUI 宿主 `PATH` 缺失与冷启动超时**：
-   - 官方文档推荐配置 `"command": "uvx", "args": ["git+https://github.com/googlecolab/colab-mcp"]`；在 Antigravity / Codex / Cursor 等 GUI 应用中常因默认极简 `PATH` 找不到 `uvx`，或首次下载 Python 3.13 与 115 个依赖耗时近 30 秒直接触发启动超时，且每次重启都会联网解析 Git HEAD。
-   - `setup-colab.sh` 在 `~/.local/share/geminidock/colab-mcp/.venv` 创建独立隔离的 Python 3.13 环境，离线秒级启动，并以绝对路径写入各宿主配置。
-2. **解决严苛客户端不支持 `notifications/tools/list_changed` 导致“工具隐身”**：
-   - 官方 `colab-mcp` 启动时只注册 1 个工具（`open_colab_browser_connection`），等浏览器连上后再通过 `notifications/tools/list_changed` 动态推送 `add_code_cell` / `run_code_cell` 等工具；对在启动时缓存工具列表的宿主，连接成功后依然看不到后续工具。
-   - `colab_mcp_bridge.py` 一方面透传原生工具与 `list_changed` 通知（Claude Code / Gemini CLI / Windsurf 直接用原生工具），另一方面从启动起就静态暴露 4 个通用工具（`colab_connect` / `colab_status` / `colab_list_tools` / `colab_call_tool`），确保所有 MCP 宿主都能调通全部 Colab 工具。
-3. **单次连接即返回完整 Schema + 长时 GPU Cell 超时控制**：
-   - 调用 `colab_connect` 完成浏览器握手后，会立即返回已解锁工具及其完整 `inputSchema`，省去额外探索轮次；`colab_call_tool` 支持按需指定 `timeout_sec`（默认 `300` 秒，最高 `1800` 秒），避免跑 GPU 代码单元被提前掐断。
-
----
-
-## 3. 一键安装与接入
+## 2. 一键安装与首次一次性授权
 
 ### 前置依赖
 
@@ -45,65 +35,109 @@ brew install uv
 # 或官方脚本：curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-### 安装并自动接入已检测到的宿主 Agent
+### 第 1 步：一键安装运行时并接入宿主 Agent
 
 ```bash
 bash setup-colab.sh
 ```
 
+`setup-colab.sh` 会在 `~/.local/share/geminidock/colab-mcp/` 下创建两套彼此隔离的 Python 3.13 虚拟环境（避免上游依赖版本冲突）：
+- `.cli-venv`：官方 `google-colab-cli`，并自动软链 `~/.local/bin/colab`；
+- `.venv`：官方 `googlecolab/colab-mcp`（加 `--headless-only` 可跳过安装浏览器版）。
+
 常用参数：
 
 ```bash
 bash setup-colab.sh --dry-run                # 仅演练，不写入磁盘
-bash setup-colab.sh --agent antigravity      # 仅接入 Antigravity
-bash setup-colab.sh --agent codex            # 仅接入 Codex（CLI / ChatGPT 桌面端）
-bash setup-colab.sh --agent claude           # 仅接入 Claude Code
-bash setup-colab.sh --agent cursor           # 仅接入 Cursor
-bash setup-colab.sh --agent none             # 仅安装本地运行时，不改宿主配置
-bash setup-colab.sh --upgrade                # 升级上游 googlecolab/colab-mcp
+bash setup-colab.sh --headless-only          # 仅装无头 GPU 模式
+bash setup-colab.sh --agent antigravity      # 仅接入 Antigravity（可选 codex / claude / cursor / all / none）
+bash setup-colab.sh --upgrade                # 升级上游 google-colab-cli 与 colab-mcp
 bash setup-colab.sh --install-uv             # 若缺少 uv 则自动安装
-bash setup-colab.sh --uninstall              # 彻底卸载本地环境及宿主配置
+bash setup-colab.sh --uninstall              # 彻底卸载本地环境、colab 软链与宿主配置
 ```
 
-安装完成后：
-1. 重启对应宿主应用（Antigravity / ChatGPT 桌面端 / Cursor）以加载 `colab-mcp`；
-2. 可运行 `bash scripts/doctor.sh` 验证第 8 项 `colab-mcp` 运行时与 stdio 握手均显示 `[OK]`。
+### 第 2 步：无头模式首次一次性登录（仅需一次，无需建 GCP 项目）
+
+官方 `google-colab-cli` 已内置 Google 公开 OAuth Client，**无需在 GCP Console 建项目或绑计费卡**。在终端执行一次：
+
+```bash
+colab whoami
+```
+
+终端会打印一个 Google 授权链接：在浏览器打开登录你的 Google 账号，复制页面显示的授权码粘贴回终端回车即可。Refresh Token 会自动保存到 **macOS 钥匙串（Keyring）**，此后所有 Agent 后台调用全部永久无头、不再弹浏览器。
+
+> 如果本机已有 `gcloud` 环境且希望改用 ADC 凭据，执行：
+> ```bash
+> gcloud auth application-default login \
+>   --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+> ```
+> 并在环境变量设置 `GEMINIDOCK_COLAB_AUTH=adc`。
+
+### 第 3 步：重启宿主应用并自检
+
+重启 Antigravity / Codex（ChatGPT 桌面端）/ Cursor，然后跑一次体检确认第 8 项绿灯：
+
+```bash
+bash scripts/doctor.sh
+```
 
 ---
 
-## 4. 日常使用示例
+## 3. 日常使用示例
 
-重启宿主后，直接在对话框里说即可（已自动安装 `colab-gpu` Skill）：
+### 口头指挥 Agent（MCP，已内置 `colab-gpu` Skill）
 
-- *「帮我连接 Google Colab，先跑一个 `!nvidia-smi` 看一下当前显卡型号。」*
-- *「连上 Colab，把 `experiments/eval.py` 的评测逻辑放到 Colab GPU 里跑一遍，把指标汇总回来。」*
-- *「查看一下 Colab 当前连接状态和可用工具。」*
+- *「用无头 Colab T4 GPU 跑一下 `nvidia-smi` 和 PyTorch CUDA 检查。」*
+- *「在 Colab 上用 L4 GPU 跑 `experiments/eval.py`，把最终指标返回给我并自动释放机器。」*
+- *「帮我开一个叫 `gpu1` 的 Colab T4 持久会话，装好 `transformers`，上传 `data/sample.jsonl` 跑两轮测试，跑完记得停掉 `gpu1`。」*
+- *「查一下我 Colab 当前还有多少算力单元、有没有忘记关的活跃会话。」*
 
-### 首次浏览器握手流程
+### 终端直用 `colab` CLI
 
-1. Agent 调用 `colab_connect`（底层调用官方 `open_colab_browser_connection`）；
-2. 系统默认浏览器会自动打开一个带本地回环 Token 的 `https://colab.research.google.com/...` 标签页；
-3. 在浏览器中登录 Google 账号并点击页面上的「允许连接」提示（60 秒内完成）；
-4. 若需要 GPU / TPU，在 Colab 网页右上角 **代码执行程序 → 更改运行时类型** 切换到目标硬件；
-5. Agent 收到已解锁的工具列表后，即可通过 `colab_call_tool`（或原生工具）自动新建 Cell、写入代码、执行并读取输出。
+```bash
+# 一次性无头 GPU 任务（起 VM -> 跑脚本 -> 自动销毁）
+colab run --gpu T4 train.py --epochs 5
+
+# 持久会话（跨次执行保留 GPU 显存与已导入模块）
+colab new -s gpu1 --gpu T4
+colab install -s gpu1 torch transformers
+colab exec -s gpu1 -f eval.py
+colab download -s gpu1 /content/metrics.json ./metrics.json
+colab stop -s gpu1
+
+# 查状态与算力余额
+colab sessions
+colab usage
+```
 
 ---
 
-## 5. 桥接层暴露的工具一览
+## 4. 桥接层暴露的工具一览
 
-| 工具名 | 参数 | 说明 |
+`colab_mcp_bridge.py` 对 `tools/call` 采用并发工作线程分发：长时 `colab_gpu_run` / `colab_session_exec` 执行期间，同一连接发来的 `colab_headless_status` / `colab_session_stop` 立即响应不阻塞。
+
+### 无头 GPU 工具（默认推荐）
+
+| 工具名 | 关键参数 | 说明 |
 | :--- | :--- | :--- |
-| `colab_connect` | `timeout_sec`（可选，默认 `75`） | 打开 Colab 浏览器连接并等待授权，成功后直接返回所有已解锁工具及 Schema |
-| `colab_status` | 无 | 查看上游 `colab-mcp` 子进程存活状态、是否已连接浏览器及已解锁工具名 |
-| `colab_list_tools` | 无 | 实时拉取上游 `colab-mcp` 当前全部工具及其完整参数 Schema |
-| `colab_call_tool` | `name`（必填）、`arguments`（对象）、`timeout_sec`（默认 `300`） | 调用任意已解锁的上游 Colab 工具（如 `add_code_cell`、`run_code_cell`、`get_cells`） |
-| *原生透传工具* | 随上游会话动态变化 | 自动透传 `open_colab_browser_connection` 及连接后动态解锁的全部官方工具 |
+| `colab_headless_status` | `auth`（可选） | 检查无头 CLI 安装态、当前账号（`whoami`）、活跃会话（`sessions`）与算力余额（`usage`） |
+| `colab_gpu_run` | `code` 或 `script_path`、`gpu`（`T4/L4/G4/A100/H100`）、`tpu`（`V5E1/V6E1`）、`high_mem`、`keep`、`env`、`timeout_sec` | 一次性无头任务（`colab run`），默认执行完自动销毁 VM 防算力泄漏 |
+| `colab_session_new` | `session`（必填）、`gpu`、`tpu`、`high_mem` | 创建命名持久云端运行时（严格校验 GPU/TPU 名称，避免未知卡名静默回退 A100） |
+| `colab_session_exec` | `session`（必填）、`code` 或 `file_path`、`output_image`、`env`、`timeout_sec` | 在持久会话内核中执行代码或本地 `.py`/`.ipynb`，跨调用保留显存状态 |
+| `colab_session_stop` | `session` 或 `all=true` | 停止并释放指定会话或全部活跃会话 |
+| `colab_file_op` | `session`、`action`（`ls/upload/download/rm/install`）、`local_path`、`remote_path`、`packages` | 远端文件传输与 `uv/pip` 装包 |
+
+### 浏览器 Notebook 工具（可视化 `.ipynb` 场景）
+
+| 工具名 | 说明 |
+| :--- | :--- |
+| `colab_connect` / `colab_status` / `colab_list_tools` / `colab_call_tool` | 封装官方 `googlecolab/colab-mcp`，透传原生工具与 `notifications/tools/list_changed`，同时静态兜底兼容不支持动态工具刷新的宿主 |
 
 ---
 
-## 6. 常见问题排查
+## 5. 常见问题排查
 
-- **连接超时（`connected: false`）**：确认浏览器已登录 Google 账号且在 Colab 标签页点击了允许连接，然后让 Agent 重新调用一次 `colab_connect`。
-- **中途关掉了 Colab 标签页**：浏览器端 WebSocket 会断开，重新调用 `colab_connect` 即可恢复，无需重启宿主应用。
-- **`!nvidia-smi` 报错找不到 GPU**：Colab 空白笔记本默认常为 CPU 运行时，在浏览器里切换运行时类型为 GPU（如 T4 / L4 / A100）后再运行即可。
-- **Codex 中调用耗时较长的 Cell 被提前中断**：`setup-colab.sh` 默认已为 `[mcp_servers.colab-mcp]` 写入 `tool_timeout_sec = 300`，如跑更长训练任务可在 `~/.codex/config.toml` 中调大该值。
+- **提示尚未登录授权**：在终端运行一次 `colab whoami`，按提示打开链接复制授权码粘回终端即可（不要误跑 `colab auth`，后者用于给云端 VM 注入 GCP 凭据）。
+- **申请 GPU 返回 `400`**：当前 Google 账号未开通对应档位（如免费账号申请 A100/H100），改用 `gpu="T4"` 或省略 `gpu` 使用 CPU；Colab Pro / Pro+ / 按量付费账号会自动解锁更高规格 GPU 与 `--high-mem`。
+- **防止算力单元泄漏**：一次性脚本优先用 `colab_gpu_run`（`keep=false` 自动销毁）；用 `colab_session_new` 开的持久会话在任务结束后务必调 `colab_session_stop(all=true)` 或终端跑 `colab stop --all`。
+- **切换账号**：终端运行 `colab logout` 清理系统钥匙串中的旧 Token，再跑 `colab whoami` 重新登录即可。

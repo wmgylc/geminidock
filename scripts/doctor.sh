@@ -246,11 +246,20 @@ else
 fi
 
 echo ""
-echo "8. 可选 Colab GPU 扩展 (colab-mcp)"
+echo "8. 可选 Colab GPU 扩展 (无头 google-colab-cli + 浏览器 colab-mcp)"
+COLAB_CLI="$INSTALL_DIR/colab-mcp/.cli-venv/bin/colab"
 COLAB_BIN="$INSTALL_DIR/colab-mcp/.venv/bin/colab-mcp"
 COLAB_BRIDGE="$INSTALL_DIR/colab_mcp_bridge.py"
-if [[ -x "$COLAB_BIN" && -f "$COLAB_BRIDGE" ]]; then
-  ok "本地 colab-mcp 运行时就绪: $COLAB_BIN"
+if [[ ( -x "$COLAB_CLI" || -x "$COLAB_BIN" ) && -f "$COLAB_BRIDGE" ]]; then
+  if [[ -x "$COLAB_CLI" ]]; then
+    CLI_VER="$("$COLAB_CLI" version 2>/dev/null | head -n 1 || echo 'ok')"
+    ok "无头 google-colab-cli 运行时就绪: $COLAB_CLI (${CLI_VER})"
+  else
+    warn "未安装无头 google-colab-cli（运行 bash setup-colab.sh 升级即可启用无头 GPU 模式）"
+  fi
+  if [[ -x "$COLAB_BIN" ]]; then
+    ok "浏览器版 colab-mcp 运行时就绪: $COLAB_BIN"
+  fi
   if [[ -f "$HOME/.gemini/config/mcp_config.json" ]] && grep -q '"colab-mcp"' "$HOME/.gemini/config/mcp_config.json"; then
     ok "Antigravity colab-mcp 已配置"
   fi
@@ -261,27 +270,32 @@ if [[ -x "$COLAB_BIN" && -f "$COLAB_BRIDGE" ]]; then
     ok "colab-gpu Skill 已安装 (~/.agents/skills/colab-gpu/SKILL.md)"
   fi
   set +e
-  COLAB_TEST="$(python3 - "$COLAB_BRIDGE" "$COLAB_BIN" <<'PY' 2>&1
+  COLAB_TEST="$(python3 - "$COLAB_BRIDGE" "$COLAB_BIN" "$COLAB_CLI" <<'PY' 2>&1
 import json, os, subprocess, sys
-bridge, colab_bin = sys.argv[1], sys.argv[2]
+bridge, colab_bin, colab_cli = sys.argv[1], sys.argv[2], sys.argv[3]
 env = os.environ.copy()
 env["GEMINIDOCK_COLAB_MCP_BIN"] = colab_bin
+env["GEMINIDOCK_COLAB_CLI_BIN"] = colab_cli
 p = subprocess.Popen([sys.executable, bridge], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
 try:
     def rpc(obj):
         p.stdin.write(json.dumps(obj) + "\n")
         p.stdin.flush()
         return json.loads(p.stdout.readline())
-    rpc({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"1.0"}}})
+    rpc({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"2.0"}}})
     p.stdin.write(json.dumps({"jsonrpc":"2.0","method":"notifications/initialized"}) + "\n")
     p.stdin.flush()
     r2 = rpc({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-    r3 = rpc({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"colab_status","arguments":{}}})
     tools = [t["name"] for t in r2["result"]["tools"]]
-    st = json.loads(r3["result"]["content"][0]["text"])
-    if not st.get("upstream_running"):
-        print(st.get("error") or "upstream not running"); sys.exit(1)
-    print(",".join(tools))
+    r3 = rpc({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"colab_headless_status","arguments":{}}})
+    hs = json.loads(r3["result"]["content"][0]["text"])
+    if os.access(colab_bin, os.X_OK):
+        r4 = rpc({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"colab_status","arguments":{}}})
+        bs = json.loads(r4["result"]["content"][0]["text"])
+        if not bs.get("upstream_running"):
+            print(bs.get("error") or "upstream not running"); sys.exit(1)
+    auth_flag = "AUTH_OK" if hs.get("authenticated") else "AUTH_NEEDED"
+    print(f"{auth_flag}|{len(tools)}|{','.join(tools)}")
 finally:
     p.terminate()
     try:
@@ -293,12 +307,20 @@ PY
   COLAB_RC=$?
   set -e
   if [[ "${COLAB_RC}" -eq 0 ]]; then
-    ok "colab_mcp_bridge.py stdio 握手通过，暴露工具: ${COLAB_TEST}"
+    AUTH_FLAG="${COLAB_TEST%%|*}"
+    REST="${COLAB_TEST#*|}"
+    TOOL_CNT="${REST%%|*}"
+    ok "colab_mcp_bridge.py stdio 握手通过（暴露 ${TOOL_CNT} 个双模式工具）"
+    if [[ "$AUTH_FLAG" == "AUTH_OK" ]]; then
+      ok "无头 Colab CLI 已登录授权（可直接无头申请 GPU/TPU）"
+    else
+      info "无头 Colab CLI 尚未完成一次性登录（首次使用在终端跑一次 colab whoami 即可永久无头免登）"
+    fi
   else
     fail "colab_mcp_bridge.py 握手失败: ${COLAB_TEST}"
   fi
 else
-  info "未安装可选 Colab GPU 扩展（如需将 GPU/Python 算力任务卸载到 Colab 可运行 bash setup-colab.sh）"
+  info "未安装可选 Colab GPU 扩展（如需将 GPU/Python 算力任务无头卸载到 Colab 可运行 bash setup-colab.sh）"
 fi
 
 echo ""

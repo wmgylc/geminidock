@@ -47,6 +47,12 @@ fi
 launchctl bootout "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null || launchctl unload "$PLIST_PATH" 2>/dev/null || true
 rm -f "$PLIST_PATH"
 rm -f "$BIN_LINK" "$DOCK_LINK"
+if [[ -L "$HOME/.local/bin/colab" ]]; then
+  COLAB_TARGET="$(readlink "$HOME/.local/bin/colab" || true)"
+  if [[ "$COLAB_TARGET" == "$INSTALL_DIR/colab-mcp/"* ]]; then
+    rm -f "$HOME/.local/bin/colab"
+  fi
+fi
 rm -rf "$INSTALL_DIR"
 echo "✓ 已删除主程序与软链"
 

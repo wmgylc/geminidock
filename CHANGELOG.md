@@ -2,6 +2,38 @@
 
 本项目所有重要变更均记录于此。
 
+## [1.4.0] - 2026-12-16
+
+### 新增
+- **Google Colab 无头 GPU 运行模式（双模式升级）**：
+  - `setup-colab.sh` 在独立隔离环境（`.cli-venv`）中安装官方 `googlecolab/google-colab-cli` 并创建 `~/.local/bin/colab` 软链（与浏览器版 `.venv` 依赖彻底隔离，新增 `--headless-only` 参数）；一次终端 `colab whoami` 授权存入系统钥匙串后，全程纯后台无头运行、无需打开浏览器标签页。
+  - `colab_mcp_bridge.py` 升级为并发双模式 MCP 服务，保留原有浏览器 Notebook 工具并新增 6 个无头 GPU 工具：`colab_headless_status`、`colab_gpu_run`（`colab run` 一次性执行完自动释放 VM）、`colab_session_new`、`colab_session_exec`、`colab_session_stop` 与 `colab_file_op`（`ls` / `upload` / `download` / `rm` / `install`）；严格校验合法 GPU/TPU 型号防止静默回退 A100，未登录时快速返回清晰授权引导不卡死。
+  - 更新 `skills/colab-gpu/SKILL.md`、`scripts/doctor.sh`（第 8 项同步检查无头 CLI 与登录态）、`uninstall.sh`、`docs/colab-mcp.md`、`README.md` 与 `test_colab_mcp_bridge.py`（扩充至 7 项双模式单测）。
+
+## [1.3.1] - 2026-12-15
+
+### 修复
+- **防重复发送与重派（#9）**：移除 `inputAndSendPromptBackground` 发送未确认时的二次点击，延长单次确认窗口并在未确认时标记 `MAYBE_SENT`；`gemini-app-run` 遇到 `MAYBE_SENT` 时不再换新对话重派，避免同一任务重复发进两个对话。
+- **修复 `pool_all_busy` 死循环狂点侧边栏与强拉起已关闭客户端（#10）**：
+  - `ax_helper.swift` 精准区分「已登记槽位真实忙碌」与「已排除/目录不匹配的失效槽位」，新增 `invalid_convs` 回传失效槽位，不再把无关会话或坏槽位误判成 `pool_all_busy: true`。
+  - `gemini-app-run` 对 `invalid_convs` 与 `followup` 命中防串话护栏的目录不匹配槽位自动标脏（`mount_mismatch`）踢出复用候选；为 `pool_all_busy` 增加最大重试次数（`GEMINI_APP_MAX_POOL_BUSY_RETRIES`，默认 `3`）与退避间隔（`GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS`，默认 `10s`）。
+  - 重试循环与退避等待期间持续检查 `Gemini.app` 存活状态，用户手动关闭客户端后立即中止退出，不再强行拉起。
+
+## [1.3.0] - 2026-12-14
+
+### 新增与修复
+- **MCP 并发非阻塞派发、防 3 分钟超时与按 ID 回收**（#6、#5）：
+  - `dispatch` / `followup` 新增 `background`、`wait_seconds`（默认 `145s`，超时不杀进程平滑转 `running` 返回 `task_id` / `conv_id` / `pid`）与显式分钟参数别名 `timeout_min`；`status` 新增 `task_id` 参数直接返回结构化状态与最新 `result.md`。
+  - `mcp_server.py` 改为并发工作线程处理 `tools/call`，同一 stdio 连接在长任务等待期间 `status` / `ping` 立即响应；分离 `stdout`/`stderr` 防日志干扰 `result_path`，使用全局递增序列 + UUID 命名防并发覆盖，并自动回收后台子进程杜绝僵尸进程。
+- **零弹窗模型读取修复与后台切模型**（#7）：
+  - 修复 `read-model` 用宽泛关键词误将 `project` 目录芯片识别为模型的问题，改为精准定位 `AXIdentifier == "tab_stop_model_selector"`。
+  - 新增 `--model`、`GEMINI_APP_DEFAULT_MODEL` 与 MCP `model` 参数，通过 Gemini.app 菜单栏「下一个模型 / Next Model」零弹窗后台切换；目标不可用时自动恢复原模型并列出可选模型。
+- **Codex MCP 长任务超时修复与幽灵槽位清理**（#8）：
+  - `scripts/setup-agent.sh` 与 `examples/codex-config.toml` 默认写入 `tool_timeout_sec = 3600`，避免 Codex 默认 60s 切断长任务。
+  - 预检（`filter_preferred_convs_live` / `cmd_run`）跳过侧边栏已删除的幽灵槽位（`gemini_running=true && conv_found=false`，同时保留主窗口暂时不可读的边界保护）。
+- **Apple Silicon 遗留 Intel Python 兼容修复**（#4、#3）：
+  - `scripts/setup-agent.sh` 与 `setup-colab.sh` 的 `resolve_python3()` 增加 `--version` 可运行校验，跳过 `Bad CPU type` 的旧 Intel `python3` 并将选中目录前置进 `PATH`。
+
 ## [1.2.0] - 2026-12-14
 
 ### 新增

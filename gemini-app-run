@@ -95,6 +95,37 @@ MAX_CONTINUE_SEND_FAILS = 3
 MAX_LIVE_CONV_CHECKS = 3  # 依据: 12-11 17:40 实测池里 73 个空闲对话逐个 conv-status(每个 10-35 秒)占着派发锁 30 分钟,堵住 10 件派发;找到 1 个健康的就停,最多查 3 个,都不行改开新对话
 # 依据: 任务书约定续跑或派发连续发送失败后最多改开新对话重派 1 次，避免无限开新对话刷屏
 MAX_REDISPATCH_NEW_CONV = 1
+# 依据: Issue #10 — pool_all_busy 时限制最大重试次数与退避间隔，避免在 480s 内每 2 秒狂点侧边栏
+DEFAULT_MAX_POOL_BUSY_RETRIES = 3
+DEFAULT_POOL_BUSY_RETRY_WAIT_SECS = 10.0
+
+
+def get_max_pool_busy_retries() -> int:
+    raw = os.environ.get("GEMINI_APP_MAX_POOL_BUSY_RETRIES", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_POOL_BUSY_RETRIES
+
+
+def get_pool_busy_retry_wait_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS", "").strip()
+    if raw:
+        try:
+            return max(0.1, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_POOL_BUSY_RETRY_WAIT_SECS
+
+
+def is_maybe_sent(resp):
+    """发送后未能确认、但任务可能已经发出（ax_helper 返回的错误带 MAYBE_SENT 标记）。
+
+    这种情况下换新对话重派或再次续跑，会把同一任务发进多个对话，所以上层不再重发。
+    """
+    return isinstance(resp, dict) and "MAYBE_SENT" in str(resp.get("error") or "")
 # 依据: 续跑达到上限仍未出现 DONE 的独立退出码,与原超时退出码 124 明确区分; 未验证: 上游调用方分流策略
 EXIT_CODE_CONTINUE_EXHAUSTED = 16
 # 依据: 紧接续跑耗尽退出码 16，独立标识对话停在「需要注意」(等人确认)超时的失败退出码
@@ -595,6 +626,21 @@ def parse_ps_etime_sec(etime_str: str) -> float:
 
 def get_gemini_app_pids() -> list[tuple[int, float]]:
     """返回当前运行的 /Applications/Gemini.app/Contents/MacOS/Gemini 主进程列表 [(pid, uptime_sec)]。"""
+    fake_pids_file = os.environ.get("GEMINI_APP_RUN_FAKE_PIDS_FILE", "").strip()
+    if fake_pids_file:
+        p = Path(fake_pids_file)
+        if not p.is_file():
+            return []
+        fake_out: list[tuple[int, float]] = []
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                fake_out.append((int(s), 60.0))
+            except ValueError:
+                continue
+        return fake_out
     try:
         res = subprocess.run(
             ["ps", "-eo", "pid=,etime=,comm="],
@@ -1904,20 +1950,29 @@ def filter_preferred_convs_live(
             excluded_set.add(cid)
             eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
             continue
-        if chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
-            if chk_data.get("needs_attention"):
+        if chk_code == 0 and chk_data.get("ok"):
+            if (
+                chk_data.get("gemini_running")
+                and not chk_data.get("conv_found")
+                and "未能读取" not in str(chk_data.get("message") or "")
+            ):
                 excluded_set.add(cid)
-                entry = convs.get(cid)
-                if isinstance(entry, dict):
-                    entry["last_done"] = False
-                    entry["last_outcome"] = "needs_attention"
-                    pool_dirty = True
-                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
+                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
                 continue
-            if chk_data.get("in_progress"):
-                excluded_set.add(cid)
-                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
-                continue
+            if chk_data.get("conv_found"):
+                if chk_data.get("needs_attention"):
+                    excluded_set.add(cid)
+                    entry = convs.get(cid)
+                    if isinstance(entry, dict):
+                        entry["last_done"] = False
+                        entry["last_outcome"] = "needs_attention"
+                        pool_dirty = True
+                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态为「需要注意」(等人确认)。")
+                    continue
+                if chk_data.get("in_progress"):
+                    excluded_set.add(cid)
+                    eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时状态仍为「进行中」。")
+                    continue
         filtered.append(cid)
     return filtered, sorted(excluded_set), pool_dirty
 
@@ -2051,6 +2106,10 @@ def cmd_check(_args) -> int:
             print(f"  当前账号: {active_user}")
         connected = data.get("connected_folders") or []
         print(f"  已连接目录数: {len(connected)}")
+        if data.get("screen_locked"):
+            print("  屏幕状态: 已锁屏（锁屏状态下 WindowServer 不暴露主窗口，派发将返回退出码 11）")
+        elif data.get("display_asleep"):
+            print("  屏幕状态: 显示器息屏（派发前将尝试自动唤醒）")
         rec = data.get("recommended_roots") or {}
         if rec:
             parts = [f"{k}({'已连' if v else '未连'})" for k, v in sorted(rec.items())]
@@ -2626,7 +2685,8 @@ def cmd_run(args) -> int:
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
-    requested_model_tier = detect_brief_model_tier(brief_dst)
+    effective_model = (getattr(args, "model", None) or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip()
+    requested_model_tier = effective_model or detect_brief_model_tier(brief_dst)
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
         eprint(f"[gemini-app-run] 提示：任务书标记 [重]/[方案]（期望最强思考档），但 Gemini.app 模型档位 AX 不可读：{model_probe.get('message')}")
@@ -2769,13 +2829,24 @@ def cmd_run(args) -> int:
                         resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     else:
                         target_mount = mount_dir or str(project_dir)
-                        c_code, c_resp = run_helper_json([
+                        continue_args = [
                             "continue-conv",
                             "--conv-id", target_conv_id,
                             "--mount-dir", target_mount,
                             "--prompt", prompt,
-                        ], timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch))
+                        ]
+                        if effective_model:
+                            continue_args += ["--model", effective_model]
+                        c_code, c_resp = run_helper_json(
+                            continue_args,
+                            timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
+                        )
                         if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
+                            if c_resp.get("model_tier"):
+                                state["model_tier"] = str(c_resp.get("model_tier"))
+                                state["model_readable"] = bool(c_resp.get("model_readable", True))
+                                if c_resp.get("model_changed"):
+                                    eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
                             code = 0
                             resp = dict(c_resp)
                             resp["dispatch_mode"] = "followup"
@@ -2819,10 +2890,25 @@ def cmd_run(args) -> int:
                                 err_f = f"原会话 {target_conv_id} 仍在运行中，无法追问，请改用新派"
                             else:
                                 code = c_code if c_code != 0 else EXIT_CODE_CONV_UNHEALTHY
-                                err_f = f"{c_resp.get('error') or c_resp.get('message') or '同一对话追问失败'}，请改用新派"
+                                raw_err = str(c_resp.get("error") or c_resp.get("message") or "同一对话追问失败")
+                                if "防串话护栏拦截" in raw_err or "目录标签不匹配" in raw_err:
+                                    entry = pool.get("conversations", {}).get(target_conv_id)
+                                    if isinstance(entry, dict):
+                                        entry["last_done"] = False
+                                        entry["last_outcome"] = "mount_mismatch"
+                                        save_pool(pool)
+                                err_f = f"{raw_err}，请改用新派"
                             resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
     else:
+        pool_busy_retries = 0
+        max_pool_busy_retries = get_max_pool_busy_retries()
+        pool_busy_wait_sec = get_pool_busy_retry_wait_sec()
+        gemini_was_running = bool(get_gemini_app_pids())
         while True:
+            if (pool_busy_retries > 0 or redispatch_count > 0) and gemini_was_running and not get_gemini_app_pids():
+                code = 13
+                resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
+                break
             if time.time() >= dispatch_deadline_ts:
                 code = 13
                 resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
@@ -2871,6 +2957,15 @@ def cmd_run(args) -> int:
                         if chk_data.get("timeout"):
                             prechecked_bad.add(cid)
                             eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：实时 conv-status 查询超时。")
+                        elif (
+                            chk_code == 0
+                            and chk_data.get("ok")
+                            and chk_data.get("gemini_running")
+                            and not chk_data.get("conv_found")
+                            and "未能读取" not in str(chk_data.get("message") or "")
+                        ):
+                            prechecked_bad.add(cid)
+                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
                         elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
                             if chk_data.get("needs_attention"):
                                 prechecked_bad.add(cid)
@@ -2925,6 +3020,8 @@ def cmd_run(args) -> int:
                     helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
                     if mount_dir:
                         helper_args += ["--mount-dir", mount_dir]
+                    if effective_model:
+                        helper_args += ["--model", effective_model]
                     for cid in preferred_convs:
                         helper_args += ["--preferred-conv", cid]
                     for cid in excluded_convs:
@@ -2939,6 +3036,11 @@ def cmd_run(args) -> int:
                         timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                     )
                     if code == 0 and resp.get("ok"):
+                        if resp.get("model_tier"):
+                            state["model_tier"] = str(resp.get("model_tier"))
+                            state["model_readable"] = bool(resp.get("model_readable", True))
+                            if resp.get("model_changed"):
+                                eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
                         if cid:
@@ -2964,7 +3066,7 @@ def cmd_run(args) -> int:
                                 record_mcp_conversation(cid, conv_title=conv_title, mount_dir=actual_mount_now)
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
-                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
                             local_excluded_convs.add(bad_cid)
@@ -2973,6 +3075,20 @@ def cmd_run(args) -> int:
                                 entry["last_done"] = False
                                 entry["last_outcome"] = "failed"
                                 save_pool(pool)
+                    elif code == 13 and resp.get("invalid_convs"):
+                        invalid_list = [str(c) for c in (resp.get("invalid_convs") or []) if c]
+                        if invalid_list:
+                            dirty_pool = False
+                            for bad_cid in invalid_list:
+                                local_excluded_convs.add(bad_cid)
+                                entry = pool.get("conversations", {}).get(bad_cid)
+                                if isinstance(entry, dict):
+                                    entry["last_done"] = False
+                                    entry["last_outcome"] = "mount_mismatch"
+                                    dirty_pool = True
+                            if dirty_pool:
+                                save_pool(pool)
+                            eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_list)}")
 
             if code == 0 and resp.get("ok"):
                 break
@@ -2981,7 +3097,7 @@ def cmd_run(args) -> int:
                 if not resp.get("error"):
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 break
-            if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+            if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                 redispatch_count += 1
                 force_new_conv = True
                 eprint(
@@ -2990,8 +3106,36 @@ def cmd_run(args) -> int:
                 )
                 continue
             if code == 13 and resp.get("pool_all_busy") and time.time() < dispatch_deadline_ts:
-                # 依据: 启用 steer-file 时轮询间隔上限 2.0s，确保中途插话及时响应且不过度占 CPU。
-                time.sleep(min(poll_sec, 2.0))
+                if get_gemini_app_pids():
+                    gemini_was_running = True
+                pool_busy_retries += 1
+                if pool_busy_retries > max_pool_busy_retries:
+                    resp = {
+                        "ok": False,
+                        "code": 13,
+                        "pool_all_busy": True,
+                        "error": (
+                            f"派发中止：连续 {pool_busy_retries} 次扫描未找到可用空闲复用槽位（pool_all_busy），"
+                            f"已停止重试避免持续切换侧边栏。可等待当前任务完成后重试，或执行 "
+                            f"`gemini-app-run prepare-pool --dir {mount_dir or project_dir}` 补充槽位。"
+                        ),
+                    }
+                    break
+                wait_sec = min(pool_busy_wait_sec, max(0.0, dispatch_deadline_ts - time.time()))
+                eprint(
+                    f"[gemini-app-run] 复用槽位全忙（第 {pool_busy_retries}/{max_pool_busy_retries} 次），"
+                    f"{wait_sec:.1f}s 后重试..."
+                )
+                wait_until = time.monotonic() + wait_sec
+                app_closed_during_wait = False
+                while time.monotonic() < wait_until:
+                    if gemini_was_running and not get_gemini_app_pids():
+                        app_closed_during_wait = True
+                        break
+                    time.sleep(min(0.5, max(0.0, wait_until - time.monotonic())))
+                if app_closed_during_wait or (gemini_was_running and not get_gemini_app_pids()):
+                    resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
+                    break
                 continue
             break
 
@@ -3424,6 +3568,25 @@ def cmd_run(args) -> int:
                                     f"[gemini-app-run] 任务 {task_id} 检测到会话 {active_conv_id} 已停止且 result.md 末行无 DONE，"
                                     f"已在同会话发送第 {continue_count}/{MAX_CONTINUE_COUNT} 次续跑提示。"
                                 )
+                            elif is_maybe_sent(c_data):
+                                # 续跑提示可能已经发出，只是界面没刷新：按已续跑处理，不再重发，避免重复提示。
+                                continue_send_fail_count = 0
+                                continue_count += 1
+                                no_progress_continue_count += 1
+                                last_progress_result_size = last_result_size
+                                last_progress_file_activity = latest_file_activity
+                                touch_alive_file(task_dir, time.time())
+                                state["continue_count"] = continue_count
+                                state["no_progress_continue_count"] = no_progress_continue_count
+                                state["app_state"] = "stopped_retrying"
+                                state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+                                state["last_continue_at"] = state["app_checked_at"]
+                                save_state(state_file, state)
+                                last_continue_check_ts = time.time()
+                                eprint(
+                                    f"[gemini-app-run] 任务 {task_id} 续跑提示可能已在会话 {active_conv_id} 发出（界面未刷新），"
+                                    f"按第 {continue_count}/{MAX_CONTINUE_COUNT} 次续跑处理，不再重发。"
+                                )
                             else:
                                 continue_send_fail_count += 1
                                 err_detail = c_data.get("error") or f"续跑发送失败（退出码 {c_code}）"
@@ -3586,6 +3749,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
+    p.add_argument("--model", help="指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen），不传则读取 GEMINI_APP_DEFAULT_MODEL 或沿用界面当前模型")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
     p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")

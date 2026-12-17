@@ -88,6 +88,7 @@ struct JSONResult: Codable {
     var conv_id: String?
     var dispatch_mode: String?
     var pool_all_busy: Bool?
+    var invalid_convs: [String]?
     var desktop_restored: Bool?
     var gemini_prev_state: String?
     var restore_steps: [String]?
@@ -111,12 +112,16 @@ struct JSONResult: Codable {
     var conversations: [SidebarConvSummary]?
     var model_tier: String?
     var model_readable: Bool?
+    var model_changed: Bool?
+    var available_models: [String]?
     var composer_ready: Bool?
     var composer_has_draft: Bool?
     var composer_draft_len: Int?
     var composer_draft_text: String?
     var slot_idle_ready: Bool?
     var step_timings_ms: [String: Double]?
+    var screen_locked: Bool?
+    var display_asleep: Bool?
 }
 
 func emitAndExit(_ res: JSONResult) -> Never {
@@ -477,9 +482,47 @@ func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
     return windows.first { axString($0, "AXIdentifier") == "open-panel" }
 }
 
+func isScreenLocked() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+    if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber { return num.boolValue }
+    return false
+}
+
+func isDisplayAsleep() -> Bool {
+    return CGDisplayIsAsleep(CGMainDisplayID()) != 0
+}
+
+func wakeDisplayIfAsleep() {
+    guard !isScreenLocked(), isDisplayAsleep() else { return }
+    _ = runProcess("/usr/bin/caffeinate", ["-u", "-t", "2"])
+}
+
+func mainWindowUnavailableError(_ fallback: String) -> String {
+    if isScreenLocked() {
+        return "\(fallback)（macOS 当前处于锁屏状态，WindowServer 不会向 AXUIElement 暴露主窗口；请解锁屏幕，或在使用远程桌面如 UU 远程时关闭锁屏/后台保持唤醒后重试）"
+    }
+    if isDisplayAsleep() {
+        return "\(fallback)（macOS 显示器当前处于休眠/息屏状态，请唤醒屏幕或运行 caffeinate -dimsu 后重试）"
+    }
+    return fallback
+}
+
 func ensureMainWindow(_ axApp: AXUIElement, app: NSRunningApplication) -> AXUIElement? {
     // 最小化、隐藏(⌘H)、压在别的窗口下、桌面最上但非前台四种状态均可直接拿到主窗口，严禁做任何恢复/抬升动作。
     if let mw = getMainWindow(axApp) { return mw }
+
+    // 锁屏状态下 macOS WindowServer 不会向 AXUIElement 暴露任何标准窗口，避免盲目 open googlegemini://newchat 产生空草稿并白等超时。
+    if isScreenLocked() { return nil }
+
+    // 若仅是显示器息屏（未锁屏，例如远程桌面切后台或空闲熄屏），先尝试轻量唤醒显示器并等待 WindowServer 恢复窗口句柄。
+    if isDisplayAsleep() {
+        wakeDisplayIfAsleep()
+        let woke = waitUntil(timeoutSec: 2.0, intervalMs: 100) { getMainWindow(axApp) != nil }
+        if woke {
+            return getMainWindow(axApp)
+        }
+    }
 
     // 仅在真正完全没有主窗口（如用户 ⌘W 关窗或冷启动未建窗）时后台建窗，并立即保持隐藏或最小化，避免停留在屏幕上。
     let wasHidden = app.isHidden
@@ -615,14 +658,32 @@ func findSplitGroupChildren(_ mw: AXUIElement) -> [AXUIElement] {
     return axChildren(split)
 }
 
+func findSplitGroupPanes(_ mw: AXUIElement) -> [AXUIElement] {
+    // AXSplitGroup 子节点为 [Sidebar AXGroup, AXSplitter, Content AXGroup]；
+    // 过滤掉 AXSplitter，避免把分割线误当成内容区容器（否则 ?? mw 兜底不生效且 stop_button 检测恒为 false）。
+    return findSplitGroupChildren(mw).filter { axString($0, kAXRoleAttribute) != "AXSplitter" }
+}
+
 func findSidebarContainer(_ mw: AXUIElement) -> AXUIElement? {
-    let ch = findSplitGroupChildren(mw)
-    return ch.first
+    let panes = findSplitGroupPanes(mw)
+    if panes.count >= 2 { return panes[0] }
+    if let first = panes.first,
+       axFind(first, maxDepth: 4, pred: {
+           axString($0, kAXRoleAttribute) == "AXOutline" || axString($0, "AXIdentifier") == "sidebar_toggle"
+       }) != nil {
+        return first
+    }
+    return nil
 }
 
 func findContentContainer(_ mw: AXUIElement) -> AXUIElement? {
-    let ch = findSplitGroupChildren(mw)
-    return ch.count >= 2 ? ch[1] : nil
+    let panes = findSplitGroupPanes(mw)
+    if panes.count >= 2 { return panes.last }
+    if let only = panes.first,
+       axFind(only, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXOutline" }) == nil {
+        return only
+    }
+    return nil
 }
 
 func listSidebarConversations(_ mw: AXUIElement) -> [SidebarConvItem] {
@@ -974,6 +1035,8 @@ struct ReuseSelectionOutcome {
     var ok: Bool
     var convId: String?
     var skippedBusyCount: Int
+    var preferredBusyCount: Int
+    var invalidRegisteredConvIds: [String]
     var error: String?
 }
 
@@ -985,7 +1048,14 @@ func selectReusableMountedConversation(
     excludedConvIds: Set<String>
 ) -> ReuseSelectionOutcome {
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
-        return ReuseSelectionOutcome(ok: false, convId: nil, skippedBusyCount: 0, error: "未能展开或读取 Gemini 侧边栏会话列表")
+        return ReuseSelectionOutcome(
+            ok: false,
+            convId: nil,
+            skippedBusyCount: 0,
+            preferredBusyCount: 0,
+            invalidRegisteredConvIds: [],
+            error: "未能展开或读取 Gemini 侧边栏会话列表"
+        )
     }
 
     let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
@@ -995,18 +1065,20 @@ func selectReusableMountedConversation(
     for it in allItems { byId[it.id] = it }
 
     var skippedBusy = 0
+    var preferredBusy = 0
+    var invalidRegistered: [String] = []
     var orderedCandidates: [(item: SidebarConvItem, registered: Bool)] = []
     var seen: Set<String> = []
 
     // 1. 优先尝试池中已登记、空闲且轮数最少的会话
     for cid in preferredConvIds {
         if excludedConvIds.contains(cid) {
-            skippedBusy += 1
             continue
         }
         guard let it = byId[cid] else { continue }
         if isSidebarItemBusyOrNeedsAttention(it.desc) {
             skippedBusy += 1
+            preferredBusy += 1
             continue
         }
         orderedCandidates.append((it, true))
@@ -1018,7 +1090,6 @@ func selectReusableMountedConversation(
     for it in allItems {
         if seen.contains(it.id) { continue }
         if excludedConvIds.contains(it.id) {
-            skippedBusy += 1
             continue
         }
         if isSidebarItemBusyOrNeedsAttention(it.desc) {
@@ -1042,6 +1113,7 @@ func selectReusableMountedConversation(
         }
         if isSidebarItemBusyOrNeedsAttention(axString(btnNow, kAXDescriptionAttribute)) {
             skippedBusy += 1
+            if cand.registered { preferredBusy += 1 }
             continue
         }
         let pressErr = axPress(btnNow)
@@ -1071,25 +1143,44 @@ func selectReusableMountedConversation(
         guard let wCheck = getMainWindow(axApp) else { continue }
         if !isConversationIdleAndReady(wCheck) {
             skippedBusy += 1
+            if cand.registered { preferredBusy += 1 }
             continue
         }
         if cand.registered {
             if hasExactFolderChip(wCheck, expectedName: mountBase) {
-                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
+                return ReuseSelectionOutcome(
+                    ok: true,
+                    convId: cand.item.id,
+                    skippedBusyCount: skippedBusy,
+                    preferredBusyCount: preferredBusy,
+                    invalidRegisteredConvIds: invalidRegistered,
+                    error: nil
+                )
             }
+            invalidRegistered.append(cand.item.id)
         } else {
             if conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) &&
                conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical) {
-                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
+                return ReuseSelectionOutcome(
+                    ok: true,
+                    convId: cand.item.id,
+                    skippedBusyCount: skippedBusy,
+                    preferredBusyCount: preferredBusy,
+                    invalidRegisteredConvIds: invalidRegistered,
+                    error: nil
+                )
             }
         }
     }
 
+    let invalidHint = invalidRegistered.isEmpty ? "" : "，已登记槽位目录不匹配 \(invalidRegistered.count) 个"
     return ReuseSelectionOutcome(
         ok: false,
         convId: nil,
         skippedBusyCount: skippedBusy,
-        error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
+        preferredBusyCount: preferredBusy,
+        invalidRegisteredConvIds: invalidRegistered,
+        error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（忙碌 \(skippedBusy) 个\(invalidHint)）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
     )
 }
 
@@ -1116,7 +1207,8 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
 
     let ready = waitUntil(timeoutSec: kWindowAppearTimeoutSec, intervalMs: 80) {
         guard let curWin = getMainWindow(axApp) else { return false }
-        return axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
+        return isInTaskMode(curWin) ||
+               axFind(curWin, maxDepth: 15, pred: { axString($0, "AXIdentifier") == "chat-input-mode-assign" }) != nil
     }
     if !ready { return false }
 
@@ -1153,6 +1245,127 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
     }
 
     return true
+}
+
+// MARK: - Model Selector Helpers (Zero-Popup via AXMenuBar Next Model)
+
+func findModelSelectorButton(_ window: AXUIElement) -> AXUIElement? {
+    if let exact = axFind(window, maxDepth: 18, pred: { el in
+        axString(el, "AXIdentifier") == "tab_stop_model_selector"
+    }) {
+        return exact
+    }
+    return axFind(window, maxDepth: 18, pred: { el in
+        let role = axString(el, kAXRoleAttribute)
+        guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
+        let desc = axString(el, kAXDescriptionAttribute).lowercased()
+        let help = axString(el, kAXHelpAttribute).lowercased()
+        return desc.contains("选择模型") || desc.contains("select model") ||
+            help.contains("下一个模型") || help.contains("next model")
+    })
+}
+
+func parseModelNameFromSelector(_ btn: AXUIElement) -> String {
+    let raw = [
+        axString(btn, kAXDescriptionAttribute),
+        axString(btn, kAXTitleAttribute),
+        axString(btn, kAXValueAttribute),
+    ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "" }
+    let suffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "选择模型", "Select model"]
+    for s in suffixes {
+        if let r = trimmed.range(of: s, options: [.caseInsensitive]) {
+            let head = String(trimmed[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,，\t\n"))
+            if !head.isEmpty { return head }
+        }
+    }
+    return trimmed
+}
+
+func readCurrentModelName(_ axApp: AXUIElement) -> String? {
+    guard let mw = getMainWindow(axApp), let btn = findModelSelectorButton(mw) else { return nil }
+    let name = parseModelNameFromSelector(btn)
+    return name.isEmpty ? nil : name
+}
+
+func modelMatches(_ actual: String, target: String) -> Bool {
+    let a = actual.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let t = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if a.isEmpty || t.isEmpty { return false }
+    return a == t || a.contains(t)
+}
+
+func findNextModelMenuItem(_ axApp: AXUIElement) -> AXUIElement? {
+    guard let mbObj = axAttr(axApp, kAXMenuBarAttribute),
+          CFGetTypeID(mbObj) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    let menuBar = mbObj as! AXUIElement
+    return axFind(menuBar, maxDepth: 6, pred: { el in
+        let t = axString(el, kAXTitleAttribute)
+        return t == "下一个模型" || t == "Next Model"
+    })
+}
+
+func pressNextModelAndWait(_ axApp: AXUIElement, nextItem: AXUIElement, prevModel: String) -> String {
+    _ = axPress(nextItem)
+    let deadline = CFAbsoluteTimeGetCurrent() + 1.5
+    var cur = prevModel
+    while CFAbsoluteTimeGetCurrent() < deadline {
+        usleep(40_000)
+        if let now = readCurrentModelName(axApp), !now.isEmpty {
+            cur = now
+            if now != prevModel {
+                return now
+            }
+        }
+    }
+    return cur
+}
+
+func selectModelIfNeeded(
+    _ axApp: AXUIElement,
+    targetModel: String
+) -> (ok: Bool, currentModel: String, changed: Bool, availableModels: [String], error: String?) {
+    let target = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let startModel = readCurrentModelName(axApp) ?? ""
+    if target.isEmpty {
+        return (true, startModel, false, [], nil)
+    }
+    if !startModel.isEmpty && modelMatches(startModel, target: target) {
+        return (true, startModel, false, [], nil)
+    }
+    guard let nextItem = findNextModelMenuItem(axApp) else {
+        return (false, startModel, false, [], "未在 Gemini 菜单栏找到「下一个模型 / Next Model」菜单项")
+    }
+    var seen: [String] = []
+    if !startModel.isEmpty { seen.append(startModel) }
+    var cur = startModel
+    var matched = false
+    for _ in 0..<8 {
+        let nxt = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
+        cur = nxt
+        if !nxt.isEmpty && !seen.contains(nxt) {
+            seen.append(nxt)
+        }
+        if !nxt.isEmpty && modelMatches(nxt, target: target) {
+            matched = true
+            break
+        }
+        if nxt.isEmpty || nxt == startModel {
+            break
+        }
+    }
+    if !matched {
+        // 恢复原模型，避免残留状态变更
+        for _ in 0..<8 where !startModel.isEmpty && cur != startModel {
+            cur = pressNextModelAndWait(axApp, nextItem: nextItem, prevModel: cur)
+        }
+        let avail = seen.joined(separator: ", ")
+        return (false, cur, false, seen, "当前模式/账号无法切换到模型「\(target)」，当前可切换模型：\(avail)")
+    }
+    return (true, cur, true, seen, nil)
 }
 
 func withBackgroundFolderMenu<T>(
@@ -1658,18 +1871,13 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
         usleep(450_000)
     }
 
-    var submitted = verifySubmitted(timeout: kSubmitVerifyHalfTimeoutSec)
-    if !submitted {
-        if let wRetry = getMainWindow(axApp),
-           let sbRetry = axFind(wRetry, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }),
-           (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
-            axPress(sbRetry)
-        }
-        submitted = verifySubmitted(timeout: kSubmitVerifyHalfTimeoutSec)
-    }
+    // 不再二次点击发送：首次点击可能已经发出、只是输入框还没刷新，
+    // 再点一次会把同一任务发两遍（实测出现过同一任务进两个对话、输入框残留任务文字）。
+    // 这里只把确认等待延长到原来两次的总和；仍未确认时带 MAYBE_SENT 标记报失败，交给上层决定。
+    let submitted = verifySubmitted(timeout: kSubmitVerifyHalfTimeoutSec * 2)
 
     if !submitted {
-        return (false, backupSkipped, "后台点击发送按钮后输入框未清空，任务可能未成功发出")
+        return (false, backupSkipped, "后台点击发送按钮后输入框未清空，任务可能已发出（MAYBE_SENT），为避免重复发送不再重试")
     }
 
     if !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: kBackupPromptPostDispatchWaitSec) {
@@ -2209,6 +2417,8 @@ let trusted = AXIsProcessTrusted()
 if cmd == "check" {
     let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
     let running = getGeminiApp() != nil
+    let locked = isScreenLocked()
+    let asleep = isDisplayAsleep()
     let activeUserAlias = resolveActiveUserAlias()
     let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
     let recStatus = recommendedRootsStatus(connected: connected)
@@ -2222,20 +2432,30 @@ if cmd == "check" {
             gemini_installed: installed,
             connected_folders: connected,
             active_user_alias: activeUserAlias,
-            recommended_roots: recStatus
+            recommended_roots: recStatus,
+            screen_locked: locked,
+            display_asleep: asleep
         ))
     }
+    let checkMsg: String = {
+        if !installed { return "未找到 /Applications/Gemini.app" }
+        if locked { return "辅助功能权限正常，但当前 macOS 处于锁屏状态（WindowServer 暂不暴露主窗口，派发将返回退出码 11）" }
+        if asleep { return "辅助功能权限正常，但显示器当前处于息屏状态（派发前将尝试唤醒）" }
+        return "辅助功能权限与 Gemini.app 状态正常（纯后台零弹窗复用派发就绪）"
+    }()
     emitAndExit(JSONResult(
         ok: installed,
         code: installed ? 0 : 11,
-        message: installed ? "辅助功能权限与 Gemini.app 状态正常（纯后台零弹窗复用派发就绪）" : "未找到 /Applications/Gemini.app",
+        message: checkMsg,
         error: installed ? nil : "未安装 /Applications/Gemini.app",
         trusted: true,
         gemini_running: running,
         gemini_installed: installed,
         connected_folders: connected,
         active_user_alias: activeUserAlias,
-        recommended_roots: recStatus
+        recommended_roots: recStatus,
+        screen_locked: locked,
+        display_asleep: asleep
     ))
 }
 
@@ -2266,11 +2486,13 @@ if cmd == "composer-ready" {
         emitAndExit(JSONResult(
             ok: false,
             code: 11,
-            error: "未找到 Gemini 主窗口",
+            error: mainWindowUnavailableError("未找到 Gemini 主窗口"),
             gemini_running: true,
             composer_ready: false,
             composer_has_draft: false,
-            composer_draft_len: 0
+            composer_draft_len: 0,
+            screen_locked: isScreenLocked(),
+            display_asleep: isDisplayAsleep()
         ))
     }
     let contentRoot = findContentContainer(mw) ?? mw
@@ -2385,7 +2607,13 @@ if cmd == "prepare-pool-slot" {
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     guard let mw = ensureMainWindow(axApp, app: app) else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 已运行但未能获取主窗口"))
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口"),
+            screen_locked: isScreenLocked(),
+            display_asleep: isDisplayAsleep()
+        ))
     }
     dismissStaleDialogs(axApp)
     let beforeIds = Set(listSidebarConversations(mw).map { $0.id })
@@ -2505,6 +2733,7 @@ if cmd == "dispatch" {
     var targetDir = ""
     var mountDir: String? = nil
     var prompt = ""
+    var targetModel = ""
     var allowFolderMenu = false
     var skipPostWait = false
     var preferredConvIds: [String] = []
@@ -2519,6 +2748,9 @@ if cmd == "dispatch" {
             i += 2
         } else if args[i] == "--prompt", i + 1 < args.count {
             prompt = args[i + 1]
+            i += 2
+        } else if args[i] == "--model", i + 1 < args.count {
+            targetModel = args[i + 1]
             i += 2
         } else if args[i] == "--preferred-conv", i + 1 < args.count {
             preferredConvIds.append(args[i + 1])
@@ -2571,7 +2803,13 @@ if cmd == "dispatch" {
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
     guard let mw = ensureMainWindow(axApp, app: app) else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 已运行但未能获取主窗口"))
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("Gemini.app 已运行但未能获取主窗口"),
+            screen_locked: isScreenLocked(),
+            display_asleep: isDisplayAsleep()
+        ))
     }
 
     dismissStaleDialogs(axApp)
@@ -2683,7 +2921,8 @@ if cmd == "dispatch" {
             restore_sec: r.elapsedSec
         ))
     } else {
-        let allBusy = !preferredConvIds.isEmpty && reuse.skippedBusyCount > 0
+        // 仅当目标目录的已登记槽位真实忙碌时才标 pool_all_busy=true，避免因无关会话或坏槽位触发上层循环重扫
+        let allBusy = !preferredConvIds.isEmpty && reuse.preferredBusyCount > 0
         emitAndExit(JSONResult(
             ok: false,
             code: 13,
@@ -2694,8 +2933,35 @@ if cmd == "dispatch" {
             foreground_sec: 0.0,
             prev_app: prevName,
             dispatch_mode: "reuse_failed",
-            pool_all_busy: allBusy
+            pool_all_busy: allBusy,
+            invalid_convs: reuse.invalidRegisteredConvIds.isEmpty ? nil : reuse.invalidRegisteredConvIds
         ))
+    }
+
+    var finalModel = readCurrentModelName(axApp) ?? ""
+    var modelChanged = false
+    if !targetModel.isEmpty {
+        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+        finalModel = mRes.currentModel
+        modelChanged = mRes.changed
+        if !mRes.ok {
+            emitAndExit(JSONResult(
+                ok: false,
+                code: 14,
+                error: mRes.error ?? "切换模型失败",
+                folder_mode: folderMode,
+                mount_dir: resolvedMount,
+                target_dir: absDir,
+                foreground_sec: 0.0,
+                prev_app: prevName,
+                conv_id: selectedConvId,
+                dispatch_mode: dispatchMode,
+                model_tier: finalModel,
+                model_readable: !finalModel.isEmpty,
+                model_changed: false,
+                available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+            ))
+        }
     }
 
     let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
@@ -2711,7 +2977,10 @@ if cmd == "dispatch" {
             prev_app: prevName,
             backup_skipped: sent.backupSkipped,
             conv_id: selectedConvId,
-            dispatch_mode: dispatchMode
+            dispatch_mode: dispatchMode,
+            model_tier: finalModel,
+            model_readable: !finalModel.isEmpty,
+            model_changed: modelChanged
         ))
     }
 
@@ -2728,7 +2997,10 @@ if cmd == "dispatch" {
         window_title: title,
         backup_skipped: sent.backupSkipped,
         conv_id: selectedConvId,
-        dispatch_mode: dispatchMode
+        dispatch_mode: dispatchMode,
+        model_tier: finalModel,
+        model_readable: !finalModel.isEmpty,
+        model_changed: modelChanged
     ))
 }
 
@@ -3043,6 +3315,7 @@ if cmd == "continue-conv" {
     var convId = ""
     var mountDir = ""
     var prompt = ""
+    var targetModel = ""
     var i = 1
     while i < args.count {
         if args[i] == "--conv-id", i + 1 < args.count {
@@ -3053,6 +3326,9 @@ if cmd == "continue-conv" {
             i += 2
         } else if args[i] == "--prompt", i + 1 < args.count {
             prompt = args[i + 1]
+            i += 2
+        } else if args[i] == "--model", i + 1 < args.count {
+            targetModel = args[i + 1]
             i += 2
         } else {
             i += 1
@@ -3249,6 +3525,31 @@ if cmd == "continue-conv" {
         ))
     }
 
+    var finalModel = readCurrentModelName(axApp) ?? ""
+    var modelChanged = false
+    if !targetModel.isEmpty {
+        let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+        finalModel = mRes.currentModel
+        modelChanged = mRes.changed
+        if !mRes.ok {
+            finishContinue(JSONResult(
+                ok: false,
+                code: 14,
+                error: mRes.error ?? "在原会话切换模型失败",
+                mount_dir: mountCanonical,
+                conv_id: convId,
+                conv_found: true,
+                in_progress: false,
+                continued: false,
+                press_fallback_selected: pressFallbackSelected,
+                model_tier: finalModel,
+                model_readable: !finalModel.isEmpty,
+                model_changed: false,
+                available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+            ))
+        }
+    }
+
     let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
     if !sent.ok {
         finishContinue(JSONResult(
@@ -3261,7 +3562,10 @@ if cmd == "continue-conv" {
             conv_found: true,
             in_progress: false,
             continued: false,
-            press_fallback_selected: pressFallbackSelected
+            press_fallback_selected: pressFallbackSelected,
+            model_tier: finalModel,
+            model_readable: !finalModel.isEmpty,
+            model_changed: modelChanged
         ))
     }
 
@@ -3278,7 +3582,10 @@ if cmd == "continue-conv" {
         has_stop_button: false,
         sidebar_desc: descNow,
         continued: true,
-        press_fallback_selected: pressFallbackSelected
+        press_fallback_selected: pressFallbackSelected,
+        model_tier: finalModel,
+        model_readable: !finalModel.isEmpty,
+        model_changed: modelChanged
     ))
 }
 
@@ -3614,24 +3921,11 @@ if cmd == "read-model" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法读取模型档位", model_readable: false))
     }
     let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard let mw = getMainWindow(axApp) else {
+    guard getMainWindow(axApp) != nil else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口，无法读取模型档位", model_readable: false))
     }
-    // 依据: 模型/思考档位按钮若暴露在主窗口控件树中，通常位于深度 18 以内（与 stop_button/send_button 深度一致）。
-    let modelDepth = 18
-    let keywords = ["pro", "flash", "fast", "thinking", "思考", "模型", "深度", "2.5", "3.0"]
-    let found = axFind(mw, maxDepth: modelDepth) { el in
-        let role = axString(el, kAXRoleAttribute)
-        guard role == "AXPopUpButton" || role == "AXMenuButton" || role == "AXButton" else { return false }
-        let text = [axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute), axString(el, "AXIdentifier"), axString(el, kAXValueAttribute)]
-            .joined(separator: " ").lowercased()
-        if text.contains("stop_button") || text.contains("send_button") { return false }
-        return keywords.contains { text.contains($0) }
-    }
-    if let el = found {
-        let label = [axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute), axString(el, kAXValueAttribute)]
-            .first { !$0.isEmpty } ?? axString(el, "AXIdentifier")
-        emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: label, model_readable: true))
+    if let name = readCurrentModelName(axApp) {
+        emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: name, model_readable: true))
     }
     emitAndExit(JSONResult(ok: true, code: 0, message: "AX 树未暴露模型/思考档位控件，读不到", model_readable: false))
 }

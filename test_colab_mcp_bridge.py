@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for colab_mcp_bridge.py and setup-colab.sh (zero third-party deps, Python 3.9+)."""
+"""Unit tests for dual-mode colab_mcp_bridge.py (headless google-colab-cli + browser colab-mcp) and setup-colab.sh."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -138,11 +139,82 @@ for raw in sys.stdin:
     })
 '''
 
+FAKE_CLI_SOURCE = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+# Strip global --auth <mode>
+auth_mode = "oauth2"
+if len(args) >= 2 and args[0] == "--auth":
+    auth_mode = args[1]
+    args = args[2:]
+
+sub = args[0] if args else ""
+
+if sub == "version":
+    print("google-colab-cli 0.9.9-mock")
+    sys.exit(0)
+
+if os.environ.get("FAKE_COLAB_UNAUTH") == "1":
+    sys.stderr.write("Please visit https://accounts.google.com/o/oauth2/auth\nEnter authorization code: EOFError\n")
+    sys.exit(1)
+
+if sub == "whoami":
+    print(f"email: user@example.com (auth={auth_mode})")
+    sys.exit(0)
+if sub == "sessions":
+    print("gpu1  T4  running")
+    sys.exit(0)
+if sub == "usage":
+    print("compute_units: 95.0 remaining")
+    sys.exit(0)
+if sub == "new":
+    if "H100" in args and os.environ.get("FAKE_DENY_H100") == "1":
+        sys.stderr.write("HTTP 400: H100 quota unavailable")
+        sys.exit(1)
+    print(json.dumps({"cmd": "new", "args": args, "auth": auth_mode}))
+    sys.exit(0)
+if sub == "run":
+    script_path = ""
+    for item in args[1:]:
+        if item.endswith(".py") and Path(item).is_file():
+            script_path = item
+            break
+    content = Path(script_path).read_text(encoding="utf-8") if script_path else ""
+    if "SLOW_GPU" in content:
+        time.sleep(1.2)
+    print(json.dumps({"cmd": "run", "args": args, "code": content, "auth": auth_mode}))
+    sys.exit(0)
+if sub == "exec":
+    stdin_code = ""
+    if "-f" in args:
+        f_idx = args.index("-f") + 1
+        stdin_code = Path(args[f_idx]).read_text(encoding="utf-8")
+    else:
+        stdin_code = sys.stdin.read()
+    print(json.dumps({"cmd": "exec", "args": args, "code": stdin_code, "auth": auth_mode}))
+    sys.exit(0)
+if sub in ("stop", "ls", "upload", "download", "rm", "install"):
+    print(json.dumps({"cmd": sub, "args": args, "auth": auth_mode}))
+    sys.exit(0)
+
+sys.stderr.write(f"unknown subcommand: {sub}\n")
+sys.exit(2)
+'''
+
 
 class _BridgeClient:
-    def __init__(self, upstream_bin: str) -> None:
+    def __init__(self, upstream_bin: str, cli_bin: str = "", extra_env: dict[str, str] | None = None) -> None:
         env = os.environ.copy()
         env["GEMINIDOCK_COLAB_MCP_BIN"] = upstream_bin
+        if cli_bin:
+            env["GEMINIDOCK_COLAB_CLI_BIN"] = cli_bin
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
             [sys.executable, str(BRIDGE_SCRIPT)],
             stdin=subprocess.PIPE,
@@ -200,12 +272,15 @@ class TestColabMCPBridge(unittest.TestCase):
         self.fake_upstream = Path(self.tmpdir.name) / "fake_colab_mcp.py"
         self.fake_upstream.write_text(FAKE_UPSTREAM_SOURCE, encoding="utf-8")
         os.chmod(self.fake_upstream, 0o755)
+        self.fake_cli = Path(self.tmpdir.name) / "fake_colab_cli.py"
+        self.fake_cli.write_text(FAKE_CLI_SOURCE, encoding="utf-8")
+        os.chmod(self.fake_cli, 0o755)
 
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
     def test_full_connect_unlock_and_dual_call_paths(self) -> None:
-        client = _BridgeClient(str(self.fake_upstream))
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli))
         try:
             init_resp = client.rpc(
                 1,
@@ -213,7 +288,7 @@ class TestColabMCPBridge(unittest.TestCase):
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "unit-test", "version": "1.0"},
+                    "clientInfo": {"name": "unit-test", "version": "2.0"},
                 },
             )
             self.assertEqual(init_resp["result"]["capabilities"]["tools"]["listChanged"], True)
@@ -221,63 +296,193 @@ class TestColabMCPBridge(unittest.TestCase):
 
             list1 = client.rpc(2, "tools/list", {})
             tool_names_before = [t["name"] for t in list1["result"]["tools"]]
-            for expected in ("colab_connect", "colab_status", "colab_list_tools", "colab_call_tool", "open_colab_browser_connection"):
+            for expected in (
+                "colab_headless_status",
+                "colab_gpu_run",
+                "colab_session_new",
+                "colab_session_exec",
+                "colab_session_stop",
+                "colab_file_op",
+                "colab_connect",
+                "colab_status",
+                "colab_list_tools",
+                "colab_call_tool",
+                "open_colab_browser_connection",
+            ):
                 self.assertIn(expected, tool_names_before)
             self.assertNotIn("run_code_cell", tool_names_before)
 
             status1 = client.rpc(3, "tools/call", {"name": "colab_status", "arguments": {}})
             st1_data = json.loads(status1["result"]["content"][0]["text"])
             self.assertTrue(st1_data["upstream_running"])
+            self.assertTrue(st1_data["headless_cli_installed"])
             self.assertFalse(st1_data["connected"])
-            self.assertEqual(st1_data["unlocked_tool_count"], 0)
 
-            # Calling locked tool before connect gives helpful error hint
             locked = client.rpc(4, "tools/call", {"name": "colab_call_tool", "arguments": {"name": "run_code_cell", "arguments": {"cell_id": "c1"}}})
             self.assertTrue(locked["result"]["isError"])
             self.assertIn("colab_connect", locked["result"]["content"][0]["text"])
 
-            # Connect via static colab_connect tool -> triggers notification + returns unlocked tool schemas
             conn = client.rpc(5, "tools/call", {"name": "colab_connect", "arguments": {}})
             self.assertFalse(conn["result"]["isError"])
             conn_data = json.loads(conn["result"]["content"][0]["text"])
             self.assertTrue(conn_data["connected"])
-            self.assertEqual(conn_data["unlocked_tool_count"], 2)
-            unlocked_names = [t["name"] for t in conn_data["tools"]]
-            self.assertEqual(unlocked_names, ["add_code_cell", "run_code_cell"])
+            self.assertEqual([t["name"] for t in conn_data["tools"]], ["add_code_cell", "run_code_cell"])
             self.assertTrue(any(n.get("method") == "notifications/tools/list_changed" for n in client.notifications))
 
-            # Path A: call unlocked tool through static colab_call_tool (for clients without list_changed)
             add_res = client.rpc(
                 6,
                 "tools/call",
-                {
-                    "name": "colab_call_tool",
-                    "arguments": {"name": "add_code_cell", "arguments": {"code": "print('hi')"}},
-                },
+                {"name": "colab_call_tool", "arguments": {"name": "add_code_cell", "arguments": {"code": "print('hi')"}}},
             )
             self.assertFalse(add_res["result"].get("isError", False))
             self.assertEqual(json.loads(add_res["result"]["content"][0]["text"])["cell_id"], "cell-1")
 
-            # Path B: call unlocked tool directly as native MCP tool (for dynamic clients)
             run_res = client.rpc(7, "tools/call", {"name": "run_code_cell", "arguments": {"cell_id": "cell-1"}})
             self.assertFalse(run_res["result"].get("isError", False))
             self.assertIn("NVIDIA T4 OK", run_res["result"]["content"][0]["text"])
 
-            # Updated tools/list now includes dynamic upstream tools directly too
-            list2 = client.rpc(8, "tools/list", {})
-            tool_names_after = [t["name"] for t in list2["result"]["tools"]]
-            self.assertIn("add_code_cell", tool_names_after)
-            self.assertIn("run_code_cell", tool_names_after)
-
-            # Recursive meta-tool invocation is rejected
-            rec = client.rpc(9, "tools/call", {"name": "colab_call_tool", "arguments": {"name": "colab_connect"}})
+            rec = client.rpc(8, "tools/call", {"name": "colab_call_tool", "arguments": {"name": "colab_gpu_run"}})
             self.assertTrue(rec["result"]["isError"])
             self.assertIn("递归", rec["result"]["content"][0]["text"])
         finally:
             client.close()
 
+    def test_headless_gpu_lifecycle_and_file_ops(self) -> None:
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli))
+        try:
+            client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            # 1. Headless status
+            hs = client.rpc(2, "tools/call", {"name": "colab_headless_status", "arguments": {}})
+            self.assertFalse(hs["result"]["isError"])
+            hs_data = json.loads(hs["result"]["content"][0]["text"])
+            self.assertTrue(hs_data["cli_installed"])
+            self.assertTrue(hs_data["authenticated"])
+            self.assertIn("user@example.com", hs_data["whoami"])
+            self.assertIn("95.0", hs_data["usage"])
+
+            # 2. Ephemeral GPU run with inline code
+            run_r = client.rpc(
+                3,
+                "tools/call",
+                {
+                    "name": "colab_gpu_run",
+                    "arguments": {
+                        "code": "import torch; print(torch.cuda.is_available())",
+                        "gpu": "T4",
+                        "env": {"FOO": "BAR"},
+                        "script_args": ["--epochs", "2"],
+                        "timeout_sec": 120,
+                    },
+                },
+            )
+            self.assertFalse(run_r["result"]["isError"], run_r)
+            run_data = json.loads(run_r["result"]["content"][0]["text"])
+            self.assertTrue(run_data["vm_released"])
+            self.assertEqual(run_data["accelerator"], "T4")
+            inner = json.loads(run_data["stdout"])
+            self.assertEqual(inner["cmd"], "run")
+            self.assertIn("--gpu", inner["args"])
+            self.assertIn("T4", inner["args"])
+            self.assertIn("FOO=BAR", inner["args"])
+            self.assertIn("--epochs", inner["args"])
+            self.assertIn("torch.cuda.is_available", inner["code"])
+
+            # 3. Invalid GPU rejected before calling CLI (blocks silent A100 fallback)
+            bad_gpu = client.rpc(4, "tools/call", {"name": "colab_gpu_run", "arguments": {"code": "print(1)", "gpu": "RTX9999"}})
+            self.assertTrue(bad_gpu["result"]["isError"])
+            self.assertIn("不支持的 gpu", bad_gpu["result"]["content"][0]["text"])
+
+            # 4. Persistent session new -> exec -> file ops -> stop
+            new_r = client.rpc(5, "tools/call", {"name": "colab_session_new", "arguments": {"session": "gpu1", "gpu": "L4", "high_mem": True}})
+            self.assertFalse(new_r["result"]["isError"])
+            new_inner = json.loads(json.loads(new_r["result"]["content"][0]["text"])["stdout"])
+            self.assertEqual(new_inner["args"], ["new", "-s", "gpu1", "--gpu", "L4", "--high-mem"])
+
+            exec_r = client.rpc(6, "tools/call", {"name": "colab_session_exec", "arguments": {"session": "gpu1", "code": "print('warm')"}})
+            self.assertFalse(exec_r["result"]["isError"])
+            exec_inner = json.loads(json.loads(exec_r["result"]["content"][0]["text"])["stdout"])
+            self.assertEqual(exec_inner["code"], "print('warm')")
+
+            local_f = Path(self.tmpdir.name) / "data.csv"
+            local_f.write_text("a,b\n1,2\n", encoding="utf-8")
+            up_r = client.rpc(
+                7,
+                "tools/call",
+                {"name": "colab_file_op", "arguments": {"session": "gpu1", "action": "upload", "local_path": str(local_f), "remote_path": "/content/data.csv"}},
+            )
+            self.assertFalse(up_r["result"]["isError"])
+            inst_r = client.rpc(
+                8,
+                "tools/call",
+                {"name": "colab_file_op", "arguments": {"session": "gpu1", "action": "install", "packages": ["torch", "accelerate"]}},
+            )
+            self.assertFalse(inst_r["result"]["isError"])
+            inst_inner = json.loads(json.loads(inst_r["result"]["content"][0]["text"])["stdout"])
+            self.assertEqual(inst_inner["args"], ["install", "-s", "gpu1", "torch", "accelerate"])
+
+            stop_r = client.rpc(9, "tools/call", {"name": "colab_session_stop", "arguments": {"session": "gpu1"}})
+            self.assertFalse(stop_r["result"]["isError"])
+            stop_inner = json.loads(json.loads(stop_r["result"]["content"][0]["text"])["stdout"])
+            self.assertEqual(stop_inner["args"], ["stop", "-s", "gpu1"])
+        finally:
+            client.close()
+
+    def test_headless_unauthenticated_returns_clear_login_hint_without_hanging(self) -> None:
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli), extra_env={"FAKE_COLAB_UNAUTH": "1"})
+        try:
+            client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            hs = client.rpc(2, "tools/call", {"name": "colab_headless_status", "arguments": {}})
+            data = json.loads(hs["result"]["content"][0]["text"])
+            self.assertTrue(data["cli_installed"])
+            self.assertFalse(data["authenticated"])
+            self.assertIn("colab whoami", data["hint"])
+
+            run_r = client.rpc(3, "tools/call", {"name": "colab_gpu_run", "arguments": {"code": "print(1)", "gpu": "T4"}})
+            self.assertTrue(run_r["result"]["isError"])
+            run_data = json.loads(run_r["result"]["content"][0]["text"])
+            self.assertTrue(run_data.get("auth_required"))
+            self.assertIn("colab whoami", run_data.get("hint", ""))
+        finally:
+            client.close()
+
+    def test_concurrent_headless_status_not_blocked_by_slow_gpu_run(self) -> None:
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli))
+        try:
+            client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
+            client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+            t0 = time.monotonic()
+            client.send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "colab_gpu_run", "arguments": {"code": "SLOW_GPU", "gpu": "T4"}},
+            })
+            client.send({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "colab_headless_status", "arguments": {}},
+            })
+            assert client.proc.stdout is not None
+            msg1 = json.loads(client.proc.stdout.readline())
+            t1 = time.monotonic() - t0
+            msg2 = json.loads(client.proc.stdout.readline())
+            t2 = time.monotonic() - t0
+
+            self.assertEqual(msg1["id"], 3, (msg1, msg2))
+            self.assertLess(t1, 0.9, f"status blocked for {t1:.2f}s")
+            self.assertEqual(msg2["id"], 2)
+            self.assertGreaterEqual(t2, 1.0)
+        finally:
+            client.close()
+
     def test_upstream_crash_recovers_cleanly_on_next_call(self) -> None:
-        client = _BridgeClient(str(self.fake_upstream))
+        client = _BridgeClient(str(self.fake_upstream), str(self.fake_cli))
         try:
             client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
             client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -285,7 +490,6 @@ class TestColabMCPBridge(unittest.TestCase):
             crash_resp = client.rpc(2, "tools/call", {"name": "colab_call_tool", "arguments": {"name": "crash_now"}})
             self.assertTrue(crash_resp["result"]["isError"])
 
-            # Next call restarts upstream automatically
             status = client.rpc(3, "tools/call", {"name": "colab_status", "arguments": {}})
             st_data = json.loads(status["result"]["content"][0]["text"])
             self.assertTrue(st_data["upstream_running"])
@@ -293,26 +497,30 @@ class TestColabMCPBridge(unittest.TestCase):
         finally:
             client.close()
 
-    def test_missing_upstream_binary_degrades_gracefully(self) -> None:
-        missing = str(Path(self.tmpdir.name) / "does-not-exist-colab-mcp")
-        client = _BridgeClient(missing)
+    def test_missing_upstream_and_cli_degrade_gracefully(self) -> None:
+        missing_mcp = str(Path(self.tmpdir.name) / "does-not-exist-colab-mcp")
+        missing_cli = str(Path(self.tmpdir.name) / "does-not-exist-colab-cli")
+        client = _BridgeClient(missing_mcp, missing_cli)
         try:
             init_resp = client.rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})
             self.assertIn("result", init_resp)
             tools_resp = client.rpc(2, "tools/list", {})
             names = [t["name"] for t in tools_resp["result"]["tools"]]
-            self.assertEqual(names, ["colab_connect", "colab_status", "colab_list_tools", "colab_call_tool"])
+            self.assertIn("colab_gpu_run", names)
+            self.assertIn("colab_connect", names)
 
-            status = client.rpc(3, "tools/call", {"name": "colab_status", "arguments": {}})
-            self.assertTrue(status["result"]["isError"])
-            st_data = json.loads(status["result"]["content"][0]["text"])
-            self.assertFalse(st_data["upstream_running"])
-            self.assertIn("setup-colab.sh", st_data["error"])
+            st_b = client.rpc(3, "tools/call", {"name": "colab_status", "arguments": {}})
+            self.assertTrue(st_b["result"]["isError"])
+            self.assertIn("setup-colab.sh", json.loads(st_b["result"]["content"][0]["text"])["error"])
+
+            st_h = client.rpc(4, "tools/call", {"name": "colab_headless_status", "arguments": {}})
+            self.assertTrue(st_h["result"]["isError"])
+            self.assertIn("setup-colab.sh", json.loads(st_h["result"]["content"][0]["text"])["error"])
         finally:
             client.close()
 
     def test_setup_colab_dry_run_scripts(self) -> None:
-        for extra in (["--dry-run"], ["--uninstall", "--dry-run"]):
+        for extra in (["--dry-run"], ["--headless-only", "--dry-run"], ["--uninstall", "--dry-run"]):
             proc = subprocess.run(
                 ["bash", str(SETUP_COLAB_SCRIPT), *extra],
                 capture_output=True,

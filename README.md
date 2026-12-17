@@ -1,82 +1,77 @@
-**简体中文** | [English](README.en.md)
+<div align="center">
+
+<a href="https://github.com/hejingzhouai/geminidock">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/logo.svg" />
+    <img src="./docs/assets/logo.svg" width="68" height="68" alt="GeminiDock Logo" />
+  </picture>
+</a>
 
 # GeminiDock
 
-[![macOS CI](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg)](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml)
-[![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/macOS-15%2B%20(Apple%20Silicon)-000000?logo=apple&logoColor=white)](docs/setup.md)
-[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20(零第三方依赖)-3776AB?logo=python&logoColor=white)](docs/setup.md)
-[![Swift AX Helper](https://img.shields.io/badge/Swift-原生%20AX%20API-F05138?logo=swift&logoColor=white)](docs/reference.md)
-[![MCP Ready](https://img.shields.io/badge/MCP-Stdio%20Server-10B981)](docs/agents.md)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+**把 macOS 原生 Gemini.app（任务模式）封装成纯后台、零弹窗的 CLI 与标准 MCP 子代理工具。**
 
-把 macOS 本机原生 **`/Applications/Gemini.app`（任务 / Task 模式）** 封装成纯后台、零弹窗的命令行工具与标准 MCP 子代理服务——让你的 **Antigravity**、**Codex（CLI 与 ChatGPT 桌面端）**、**Claude Code**、**Cursor** 或 **OpenClaw** 可以直接在后台把编码、写测试、文档与仓内调研等独立任务派给 Gemini App 执行，自动回收 `result.md` 并在同一对话内追问，全程不抢前台、不盖窗口、不动鼠标键盘。
+_零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio MCP · 可选 Colab GPU 算力扩展_
+
+<p>
+  <strong>简体中文</strong> ·
+  <a href="./README.en.md">English</a> ·
+  <a href="./docs/setup.md">安装手册</a> ·
+  <a href="./docs/agents.md">宿主接入</a> ·
+  <a href="./docs/colab-mcp.md">Colab GPU</a> ·
+  <a href="./docs/reference.md">CLI 与 MCP 参考</a> ·
+  <a href="./CHANGELOG.md">更新日志</a>
+</p>
+
+<p>
+  <a href="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml">
+    <img src="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg" alt="macOS CI" />
+  </a>
+  <a href="./CHANGELOG.md">
+    <img src="https://img.shields.io/badge/Version-v1.4.0-1a1a17?style=flat-square" alt="Version v1.4.0" />
+  </a>
+  <a href="./docs/setup.md">
+    <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20Silicon-4e4d49?style=flat-square" alt="macOS 15+ Apple Silicon" />
+  </a>
+  <a href="./docs/setup.md">
+    <img src="https://img.shields.io/badge/Python-3.9%2B%20%C2%B7%20Zero%20Deps-4e4d49?style=flat-square" alt="Python 3.9+ Zero Deps" />
+  </a>
+  <a href="https://github.com/hejingzhouai/geminidock/stargazers">
+    <img src="https://img.shields.io/github/stars/hejingzhouai/geminidock?style=flat-square&color=2563eb" alt="GitHub Stars" />
+  </a>
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/github/license/hejingzhouai/geminidock?style=flat-square&color=1a1a17" alt="MIT License" />
+  </a>
+</p>
+
+</div>
+
+---
+
+**GeminiDock（`v1.4.0`）** 是 MIT 开源的本地子代理桥接工具。它不抓包、不反代、不提取 Cookie/Token，仅通过 macOS 官方辅助功能 API（`AXUIElement`）与预建的**复用会话池**，把独立编码、写测试、文档与仓内调研任务后台投递给本机已登录的 `/Applications/Gemini.app`，自动回收 `<项目>/.gemini-task/<id>/result.md` 并支持在同一对话内追问——全程不抢前台、不盖窗口、不动鼠标键盘与剪贴板。
 
 > [!IMPORTANT]
-> **平台限制**：本项目强依赖 Google 官方 macOS 原生客户端 `/Applications/Gemini.app`，因此**仅支持 Apple Silicon（M1–M4+ `arm64`）与 macOS 15 (Sequoia)+**，不支持 Intel x86 Mac，暂不支持 Windows（Windows 用户可考虑基于 Gemini 网页端的同类方案，如 [GemLatch](https://github.com/DicSeek/gemlatch)）。
-
----
-
-## 工作原理与风控说明
-
-很多人第一次看到这类工具会担心是不是反向代理或抓包转发。**都不是**：
-
-- **零反代、零抓包、零注入**：GeminiDock 不劫持网络流量、不提取 Cookie/Token、不转发第三方 API 请求，也不绕过任何官方限流。
-- **纯本机官方客户端自动化**：底层通过 macOS 官方辅助功能 API（`AXUIElement`）在本机已登录的 `/Applications/Gemini.app` 后台会话槽位中投递任务提示词，任务全程由 Gemini App 自己读写你授权过的本地目录并把结果写入 `<项目>/.gemini-task/<id>/result.md`。
-- **风控与合规建议**：
-  - 请把订阅额度当作正常使用上限，**不要通过多开账号绕过限流或进行异常高频刷量**；
-  - 仅适用于已开通桌面端「任务（Task）模式」的合规个人账号（具体以本机 Gemini.app 界面中是否出现任务模式开关为准，目前主要在 Ultra 等高档位订阅可用）；
-  - **免责声明**：本工具仅作为本地操作辅助，无法对第三方服务商未来的政策、额度或风控规则变化作出担保，请结合自身账号情况理性使用。
-
----
-
-## 模型能力边界与推荐分工
-
-Gemini.app 的任务（Task）模式目前**不支持单独调节思考强度（effort）**，且受系统提示词与沙箱工具链差异影响，在大型复杂工程上的表现弱于 Antigravity / Codex / Claude Code 主力环境。用对分工体验很好，用错定位会很折磨：
-
-| 适合派给 GeminiDock（分担主力额度） | 建议留在主力 Agent（Antigravity / Codex / Claude Code） |
-| :--- | :--- |
-| 单文件或明确指定几处文件的局部修改、逻辑补充、Bug 修复 | 跨多文件大型重构、新建完整模块、复杂架构设计 |
-| 补齐单元测试、类型标注、注释与项目文档 | 需要高思考强度（High / XHigh effort）的复杂排障 |
-| 仓内代码阅读、日志梳理、结构分析 | 宿主机联网与鉴权命令（`npm install` / `git push` / `gh` / `ssh`） |
-| 联网查资料、读公开网页（内置 `google:search` / `google:browse`） | 需要强上下文连续性与精细人工审批的主线开发 |
+> **平台限制**：核心功能强依赖 Google 官方 macOS 客户端 `/Applications/Gemini.app`，因此**仅支持 Apple Silicon（M1–M4+ `arm64`）与 macOS 15 (Sequoia)+**，不支持 Intel x86 Mac，暂不支持 Windows（Windows 用户可参考基于 Gemini 网页端的方案，如 [GemLatch](https://github.com/DicSeek/gemlatch)）。可选的 [Colab GPU 扩展](./docs/colab-mcp.md) 不依赖 `Gemini.app`，可在 Intel Mac / Linux 单独使用。
 
 ---
 
 ## 核心特性
 
-- **真后台、零弹窗、零打断**：通过原生 Swift 辅助功能助手（`AXUIElement`）配合预建的 **复用会话池（`conv_pool.json`）** 驱动 Gemini App——绝不抬升窗口（无 `AXRaise` / `activate`）、不弹 `ConnectedFolderNSMenu`、不动鼠标键盘、不改系统剪贴板。
-- **四重防串话护栏**：
-  1. `dispatch.lock` 下原子租用 `conv_id` 并绑定存活进程 PID，异常退出自动回收。
-  2. 实时检查侧边栏「进行中 / 需要注意」状态与正文 `stop_button`，绝不打断在跑任务或借用用户私聊。
-  3. 完整规范路径消歧，区分同名目录（如 `~/work` 与 `~/Projects/work`）。
-  4. 独立 `.gemini-task/<task_id>/` 交接目录 + 强制新任务隔离声明。
-- **多账号隔离支持**：自动读取 `~/Library/Application Support/com.google.GeminiMacOS/account_config` 中当前激活的账号别名（`user1` / `user2` / `user3`），严格只读当前账号已连接目录，不串读其他账号书签；也支持 `GEMINI_APP_RUN_USER_ALIAS` 显式覆盖。
-- **多件并发与长任务自愈**：仅 UI 投递瞬间串行持锁，发完即刻释放并在服务端并发运行；自动点击标准工具确认卡（`要运行吗` / `Do you want to run`）；对话提前停止无 `DONE` 时自动续跑；响应明显变慢时自动重启恢复。
-- **开箱即用的 macOS 兼容**：
-  - 原生兼容 **macOS 系统自带 `/usr/bin/python3`（3.9+）** 与 Homebrew Python 3.10–3.15，**零第三方 Python 依赖**。
-  - 本机 `swiftc` 原子编译 `gemini-ax-helper`，彻底规避下载包 Gatekeeper 拦截。
-  - 同时兼容 **简体中文** 与 **英文** 界面语言的 Gemini App。
-  - 内置配置脚本（`scripts/setup-agent.sh`）与环境自检脚本（`scripts/doctor.sh`）。
+- **真后台、零弹窗复用池** — 原生 Swift 助手（`ax_helper.swift`）配合预建会话池（`conv_pool.json`）在后台完成侧边栏切换与发送，彻底移除 `AXRaise` / `activate` 与 `ConnectedFolderNSMenu` 弹窗；支持 `--model` / `GEMINI_APP_DEFAULT_MODEL` / MCP `model` 通过菜单栏「下一个模型」零弹窗后台切模型。
+- **并发非阻塞 MCP 服务** — 零第三方依赖的 stdio MCP（`mcp_server.py`）支持 `background=true`、防 3 分钟客户端硬超时的 `wait_seconds`（超时不杀进程平滑返回 `running`）、`timeout_min` 显式分钟别名与 `status(task_id=...)` 按 ID 回收；工作线程并发响应，长任务等待期间同一连接的 `status` 与 `ping` 立即返回。
+- **四重防串话与多账号隔离** — `dispatch.lock` 原子租用并绑定存活 PID；实时检查侧边栏忙碌/确认态与正文 `stop_button`；完整规范路径消歧并自动标脏失效槽位；自动读取 `account_config` 当前激活账号别名（`user1` / `user2` / `user3`），严格隔离不同账号已连接目录。
+- **草稿保护、防重发与长任务自愈** — 20h 主动预防重启前只读检测输入框草稿（有草稿直接跳过），慢速故障重启前以 `0600` 权限落盘备份；发送未确认时带 `MAYBE_SENT` 标记禁止二次点击或换会话重派；`pool_all_busy` 内置退避上限，用户手动关闭 `Gemini.app` 立即中止不再强拉起。
+- **零依赖开箱兼容** — 兼容 macOS 系统自带 `/usr/bin/python3`（3.9+）与 Homebrew Python 3.10–3.15，跳过遗留 Intel Python；本机 `swiftc` 原子编译彻底规避 Gatekeeper 拦截；同时适配简中 / 英文界面，附带 `setup-agent.sh` 与 `doctor.sh`。
+- **可选算力与联网扩展** — 内置 Google 官方 `google-colab-cli`（**无头 GPU 模式**，一次授权存入钥匙串后纯后台跑 T4/L4/A100/H100/TPU）与 `googlecolab/colab-mcp`（浏览器 Notebook 模式）双轨桥接（`setup-colab.sh`）；另提供 17 工具 Schema 清洗版 `desktop-commander` 本地回环网关（`setup-mcp.sh`）。
 
 ---
 
-## 环境前提
+## 快速上手
 
-| 条件 | 说明 |
-| :--- | :--- |
-| **硬件** | **Apple Silicon Mac（M1–M4+ `arm64`）**，不支持 Intel x86 Mac |
-| **系统** | **macOS 15 (Sequoia) 及以上**（对齐官方 `/Applications/Gemini.app` 最低系统要求） |
-| **Gemini 桌面版** | 已安装并登录 `/Applications/Gemini.app`，且账号已开通 **任务（Task）模式** |
-| **Python** | macOS 自带 `/usr/bin/python3`（3.9+）或 Homebrew Python 3，无需安装任何 pip 包 |
-| **Xcode CLI Tools** | 强烈建议安装（`xcode-select --install`），本机编译可彻底避免 Gatekeeper 拦截 |
-| **Node.js 18+** | 可选，仅在需要配置本地 `desktop-commander` HTTP MCP 网关（`setup-mcp.sh`）时需要 |
-| **uv** | 可选，仅在需要配置 Google Colab GPU 算力扩展（`setup-colab.sh`）时需要 |
+### 1. 安装核心程序
 
----
-
-## 四步快速上手
-
-### 第 1 步：下载并安装核心程序
+需要 **Apple Silicon Mac + macOS 15+**、已登录且开通**任务（Task）模式**的 `/Applications/Gemini.app`，建议安装 Xcode CLI Tools（`xcode-select --install`）以本机编译免 Gatekeeper 拦截。
 
 ```bash
 git clone https://github.com/hejingzhouai/geminidock.git
@@ -84,15 +79,12 @@ cd geminidock
 bash install.sh --add-path
 ```
 
-> [!TIP]
-> `install.sh` 会把核心文件安装到 `~/.local/share/geminidock`，使用本机 `swiftc` 全新编译 `gemini-ax-helper`（天然无 `com.apple.quarantine` 隔离标记），并创建 `~/.local/bin/geminidock` 与 `~/.local/bin/gemini-app-run` 两条命令软链（完全等价）。
+`install.sh` 会将程序安装至 `~/.local/share/geminidock`，本机编译 `gemini-ax-helper`，并创建 `~/.local/bin/geminidock` 与 `~/.local/bin/gemini-app-run` 软链。
 
-### 第 2 步：一键接入你的宿主 Agent
-
-一条命令完成 MCP 配置、Skill 安装与规则写入（修改已有配置文件前自动生成 `.bak` 备份，支持重复幂等执行）：
+### 2. 一键接入宿主 Agent
 
 ```bash
-# 自动检测并一次性接入本机所有已安装宿主（Antigravity / Codex / Claude Code / Cursor）：
+# 自动检测本机已安装的全部宿主并幂等接入（修改前自动备份 .bak）：
 bash scripts/setup-agent.sh --agent all
 
 # 或按需单独接入：
@@ -102,68 +94,66 @@ bash scripts/setup-agent.sh --agent claude
 bash scripts/setup-agent.sh --agent cursor
 ```
 
-> [!NOTE]
-> - 执行完成后，**按 `⌘Q` 完全退出并重新打开**对应的宿主应用（Antigravity / ChatGPT 桌面端 / Cursor），让新的 `gemini-app` MCP 生效。
-> - `setup-agent.sh` 会把通用 Skill 装到 `~/.agents/skills/gemini-app/SKILL.md`（并为 Codex 建软链），**刻意不放入 `~/.gemini/config/skills/`**——避免 Gemini App 自己误读「派活给自己」的 Skill。
-> - **OpenClaw** 等支持标准 stdio MCP 或 CLI 的 Agent 也可直接接入 `python3 ~/.local/share/geminidock/mcp_server.py` 或调用 `geminidock` 命令。
+执行完成后，**按 `⌘Q` 完全退出并重开**对应的宿主应用使 `gemini-app` MCP 生效。
 
-### 第 3 步：授予 macOS 辅助功能权限（仅需一次）
+### 3. 授予 macOS 辅助功能权限（仅需一次）
 
-打开 **系统设置 → 隐私与安全性 → 辅助功能**（或在终端直接运行 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"`），添加并开启以下开关：
+打开 **系统设置 → 隐私与安全性 → 辅助功能**（终端运行 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"`），添加并开启：
 
-1. **`~/.local/share/geminidock/gemini-ax-helper`**
-   *快捷技巧*：终端运行 `open -R ~/.local/share/geminidock/gemini-ax-helper`，直接把 Finder 里选中的文件拖进「辅助功能」列表即可。
-2. **实际发起调用的宿主应用**（用到哪个勾哪个）：
-   - **Antigravity**：`/Applications/Antigravity.app`
-   - **Codex（ChatGPT 桌面端）**：`/Applications/ChatGPT.app`
-   - **终端里跑 Codex CLI / Claude Code / OpenClaw**：`Warp.app` / `iTerm.app` / `Terminal.app` / `Visual Studio Code.app`
-   - **Cursor**：`/Applications/Cursor.app`
+1. `~/.local/share/geminidock/gemini-ax-helper`（`open -R ~/.local/share/geminidock/gemini-ax-helper` 直接拖入）
+2. 实际发起调用的宿主应用（`Antigravity.app` / `ChatGPT.app` / `Cursor.app` / 终端应用）
 
-> [!IMPORTANT]
-> **高发踩坑（应用更新后旧签名失效）**：如果宿主应用（如 `Antigravity.app`）本来就在「辅助功能」列表里且开关已打开，但体检仍报退出码 `10`，这是因为应用升级后代码签名变化导致 macOS TCC 拒绝了旧记录。请选中该应用点左下角 **`-` 删除**，再点 **`+` 重新添加**并打开开关，立刻生效。
+> [!TIP]
+> 若宿主应用曾升级版本且开关已亮但仍报退出码 `10`，选中该应用点左下角 **`-` 删除再 `+` 重加**即可刷新 macOS TCC 签名记录。
 
-### 第 4 步：连接项目父目录、预建槽位并自检
+### 4. 连接项目父目录、预建槽位并自检
 
-1. 打开 `/Applications/Gemini.app` → **设置 → 任务 → 关联的文件夹**，添加你的顶层项目父目录（例如 `~/projects` 或 `~/work`）。连一次父目录后，下面所有子仓库都会自动命中，无需逐个连接。
-2. 预建 2 个后台复用会话槽位，并运行环境自检：
+1. 打开 `/Applications/Gemini.app` → **设置 → 任务 → 关联的文件夹**，添加你的顶层项目父目录（如 `~/projects` 或 `~/work`），其下所有子仓库自动生效。
+2. 预建 2 个后台复用槽位并运行体检：
 
 ```bash
-gemini-app-run prepare-pool --dir ~/projects --count 2
+geminidock prepare-pool --dir ~/projects --count 2
 bash scripts/doctor.sh
 ```
 
-看到 **`体检汇总: PASS=... WARN=0 FAIL=0`** 即表示全部配置就绪！
+看到 **`体检汇总: PASS=... WARN=0 FAIL=0`** 即就绪。
 
 ---
 
-## 日常使用
+## 宿主 Agent 支持矩阵
 
-### 方式 A：通过 MCP 口头指挥（推荐）
+| 宿主 Agent | 配置文件 | Skill 路径 | 辅助功能授权目标 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.agents/skills/gemini-app/SKILL.md` | `Antigravity.app` | 刻意不放入 `~/.gemini/config/skills/`，避免 Gemini App 读到套娃 |
+| **Codex（CLI / ChatGPT 桌面端）** | `~/.codex/config.toml` | `~/.codex/skills/gemini-app`（软链） | `ChatGPT.app` 或终端 | 默认写入 `tool_timeout_sec = 3600` 并追加 [AGENTS-snippet.md](./AGENTS-snippet.md) |
+| **Claude Code** | `claude mcp add -s user gemini-app` | `~/.claude/skills/gemini-app/SKILL.md` | 运行所在终端 / IDE | 自动通过 `claude` CLI 注册用户级 MCP |
+| **Cursor** | `~/.cursor/mcp.json` | 通用 Skill 目录 | `Cursor.app` | 锁定本机可运行 `python3` 绝对路径与完整 `PATH` |
+| **OpenClaw / Alma / 其他** | 标准 stdio `mcp_server.py` 或 CLI | — | 运行所在终端 / 宿主 | 支持 `timeout_min` 别名、并发 `status` 与异步 `background=true` |
 
-直接在主 Agent 对话框里说即可：
+---
 
-- *「让 Gemini App 去 `/Users/me/projects/my-app` 帮我给 `src/parser.py` 补齐单元测试并跑通，做完给我总结。」*
-- *「在刚才那个 Gemini App 对话里追问一下，再补上空输入的边界测试。」*
-- *「查一下 Gemini App 现在有没有在跑的任务。」*
+## 日常使用（MCP 与 CLI）
 
-`gemini-app` MCP 暴露 3 个工具：
+### 通过 MCP 口头指挥
 
-| MCP 工具 | 参数 | 用途 |
+重启宿主后直接描述任务即可（例如：*「让 Gemini App 用 Neon 模型去 `/Users/me/projects/my-app` 给 `src/parser.py` 补齐单元测试并跑通，做完给我总结」*）。
+
+| MCP 工具 | 参数 | 行为 |
 | :--- | :--- | :--- |
-| `dispatch` | `dir`, `brief_text`, `timeout`（分钟，默认 `15`） | 派发新任务并等待完成，返回 `{ result_path, conv_id, result }` |
-| `followup` | `conv_id`, `dir`, `text`, `timeout` | 在同一对话 `conv_id` 内追问续做 |
-| `status` | `all`（布尔值，默认 `false`） | 查看当前在跑与历史任务状态 |
+| `dispatch` | `dir`, `brief_text`, `timeout` / `timeout_min`（分钟，默认 `15`）, `model`, `background`, `wait_seconds`（默认 `145`） | 在 `wait_seconds` 内完成返回 `done` + `result`；超时或 `background=true` 时保留后台进程返回 `running` + `task_id` / `conv_id`（不触发客户端 3 分钟超时） |
+| `followup` | `conv_id`, `dir`, `text`, `timeout` / `timeout_min`, `model`, `background`, `wait_seconds` | 在已有会话 `conv_id` 内追问续做，支持零弹窗切模型与异步返回 |
+| `status` | `all`（默认 `false`）, `task_id`（任务 ID 或 PID） | 查全局状态或按 `task_id` 直接取结构化进度与最新 `result.md`；长任务等待期间同连接不阻塞 |
 
-### 方式 B：通过 CLI 直接调用（`geminidock` / `gemini-app-run`）
+### 通过 CLI 直接调用
 
 ```bash
-# 1. 派一件活并等待结果（退出码 0 时 stdout 最后一行打印 result.md 绝对路径）
-geminidock --dir ~/projects/my-app --brief examples/brief-template.md --timeout 20
+# 派发新任务并等待结果（退出码 0 时 stdout 末行为 result.md 绝对路径）
+geminidock --dir ~/projects/my-app --brief examples/brief-template.md --model Neon --timeout 20
 
-# 2. 在同一对话里追问
+# 在同一对话里追问
 geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
 
-# 3. 查状态 / 查槽位 / 查挂载 / 环境自检
+# 状态观测、复用池与环境检查
 geminidock status --all
 geminidock pool-status
 geminidock resolve-mount --dir ~/projects/my-app
@@ -172,93 +162,123 @@ geminidock check
 
 ---
 
-## 联网与宿主机命令（可选）
+## 工作原理、风控边界与推荐分工
 
-- **联网检索与读网页**：Gemini App 任务模式已默认自带 `google:search` 与 `google:browse`，做资料调研无需额外配置即可直接联网。
-- **本机 `desktop-commander` HTTP MCP 网关**：如需在宿主机常驻一个 `http://127.0.0.1:18765/mcp` 网关（已内置 17 工具 Schema 清洗，修复 Gemini App `RegisterDevice code=13`，并自动生成 `dc-bridge.sh` stdio 桥接脚本），运行：
+- **零反代、零抓包、零注入** — 不劫持网络流量、不转发第三方 API 请求、不绕过官方限流；任务全程由本机 `/Applications/Gemini.app` 读写已授权目录并写入 `result.md`。
+- **合规与安全边界** — 仅用于已开通任务模式的个人账号正常额度，请勿多开账号刷量；纯本地运行无遥测，仅在自动化租用会话中点击标准工具确认卡（`要运行吗` / `Do you want to run`），绝不绕过 macOS TCC 或 Security-Scoped Bookmark。
+- **模型能力与推荐分工** — Gemini.app 任务模式暂不支持调节思考强度（effort），在大型复杂工程上弱于主力环境；按场景分工效果最好：
 
-```bash
-bash setup-mcp.sh
+| 适合派给 GeminiDock（分担主力额度） | 建议留在主力 Agent（Antigravity / Codex / Claude Code） |
+| :--- | :--- |
+| 单文件或明确范围的局部修改、逻辑补充、Bug 修复 | 跨多文件大型重构、新建完整模块、复杂架构设计 |
+| 补齐单元测试、类型标注、注释与项目文档 | 需要高思考强度（High / XHigh effort）的复杂排障 |
+| 仓内代码阅读、日志梳理、结构分析 | 宿主机联网与鉴权命令（`npm install` / `git push` / `gh` / `ssh`） |
+| 联网查资料、读公开网页（内置 `google:search` / `google:browse`） | 需要强上下文连续性与精细人工审批的主线开发 |
+
+---
+
+## 可选扩展
+
+| 扩展 | 一键安装命令 | 依赖 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **Google Colab 无头 GPU 算力节点** | `bash setup-colab.sh` | `uv` | 双模式支持：**无头 GPU 模式**（官方 `google-colab-cli`，一次 `colab whoami` 存钥匙串后不弹浏览器，提供 `colab_gpu_run` / `colab_session_*` / `colab_file_op` 并发 MCP 工具，直接申请 T4/L4/A100/H100/TPU）+ **浏览器 Notebook 模式**（官方 `colab-mcp`）。**仅用于计算任务，禁止搭建公网 LLM 反代**。详见 [docs/colab-mcp.md](./docs/colab-mcp.md) |
+| **`desktop-commander` 本地回环网关** | `bash setup-mcp.sh` | Node.js 18+ | 常驻 `127.0.0.1:18765/mcp`（32 字节 Bearer Key 保护），内置 17 工具 Schema 清洗修复 Gemini App `RegisterDevice code=13` 并生成 `dc-bridge.sh`。详见 [docs/network-mcp.md](./docs/network-mcp.md) |
+
+---
+
+## 仓库结构
+
+```text
+geminidock/
+├── gemini-app-run              # 主调度 CLI（公平锁、复用池、防串话、草稿保护、自愈重启）
+├── ax_helper.swift             # 原生 Swift AXUIElement 助手（零弹窗派发、切模型、多账号解析）
+├── mcp_server.py               # 并发非阻塞 stdio MCP 服务（dispatch / followup / status，零依赖）
+├── colab_mcp_bridge.py         # 双模式 Colab MCP 桥接层（无头 google-colab-cli + 浏览器 colab-mcp）
+├── run_status.py               # 任务状态汇总与终端渲染模块
+├── install.sh                  # 本机编译安装脚本（arm64 / macOS 15+ 校验）
+├── setup-colab.sh              # 可选 Google Colab GPU 扩展一键安装与宿主接入
+├── setup-mcp.sh                # 可选 desktop-commander 回环网关部署与 Schema 清洗
+├── uninstall.sh                # 完整卸载脚本（支持 --dry-run / --all）
+├── scripts/
+│   ├── setup-agent.sh          # Antigravity / Codex / Claude Code / Cursor 一键幂等接入
+│   └── doctor.sh               # 8 大维度 25 项端到端环境自检脚本
+├── skills/
+│   ├── gemini-app/SKILL.md     # Gemini App 子代理调用规范
+│   └── colab-gpu/SKILL.md      # Colab GPU 算力卸载规范与合规红线
+├── docs/                       # 安装手册、宿主接入、Colab 指南、联网网关、技术参考与 SVG 图标
+├── examples/                   # 任务书模板与各宿主 MCP 配置样例
+└── test_*.py                   # 104 项零外部依赖单元测试（兼容系统自带 Python 3.9+）
 ```
 
-> [!NOTE]
-> 关于 Gemini App v1.153+ 任务模式下自定义本地 MCP 的实测边界（`enableLocalMcpDirectTools`）以及主/子代理分工说明，请查看 [docs/network-mcp.md](docs/network-mcp.md)。
-
 ---
 
-## Google Colab GPU 算力扩展（可选）
-
-基于 Google 官方开源的 **[googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp)**，并内置零依赖桥接层（[colab_mcp_bridge.py](colab_mcp_bridge.py)），把 Python 数据分析、模型微调/评测、批量 ASR/OCR 等重算力任务卸载到 Colab GPU/TPU 执行：
+## 本地开发与验证
 
 ```bash
-bash setup-colab.sh
+# 1. 编译原生 Swift 助手（零警告）
+swiftc -O -framework Cocoa -framework ApplicationServices ax_helper.swift -o gemini-ax-helper
+
+# 2. 在系统自带 Python 3.9+ 运行全量 104 项单元测试
+/usr/bin/python3 -m unittest test_colab_mcp_bridge.py test_mcp_server.py test_gemini_app_run.py
+
+# 3. 检查 Shell 语法与安装脚本 dry-run
+for s in install.sh setup-mcp.sh setup-colab.sh uninstall.sh scripts/setup-agent.sh scripts/doctor.sh; do bash -n "$s"; done
+bash install.sh --dry-run && bash setup-colab.sh --dry-run
+
+# 4. 本机实装与全项环境自检
+bash install.sh && bash scripts/doctor.sh
 ```
 
-- **独立隔离运行时**：通过 `uv` 在 `~/.local/share/geminidock/colab-mcp/.venv` 预装 Python 3.13 环境，避开 GUI 应用找不到 `uvx` 与首次冷启动超时；
-- **全宿主兼容**：透传官方动态工具与 `notifications/tools/list_changed`，同时静态暴露 `colab_connect` / `colab_status` / `colab_list_tools` / `colab_call_tool`，解决 Antigravity / Codex / Cursor 等宿主缓存工具列表导致连上后看不到 Notebook 工具的问题；
-- **合规边界**：仅用于交互式 Notebook/GPU 算力计算，不支持也不提供在 Colab 上搭建常驻公网 LLM 反代。详情见 [docs/colab-mcp.md](docs/colab-mcp.md)。
-
 ---
 
-## 常见使用问题（FAQ）
+## 常见问题与故障排查
 
-1. **Mac 合盖或休眠导致长任务中断怎么办？**
-   - 先在 Gemini.app **设置 → 任务** 中打开自带开关 **「让此 Mac 保持唤醒状态以运行任务」**；
-   - 如果需要跑长时间批处理，在接通电源且散热良好的前提下，可在终端另开一个窗口运行 `caffeinate -dimsu` 保持系统不休眠（任务结束后按 `Ctrl+C` 恢复默认睡眠；注意不要在密闭包内合盖运行）。
-2. **Gemini App 登录了多个账号，需要切号或退出其他账号吗？**
-   - 不需要。GeminiDock 会自动解析 `~/Library/Application Support/com.google.GeminiMacOS/account_config` 中当前激活的账号（如 `user1` / `user2` / `user3`），严格只读取当前激活账号的已连接目录；如需显式指定，可设置环境变量 `GEMINI_APP_RUN_USER_ALIAS=user2`。
-3. **派活时用的是 Gemini 的哪个模型？可以切换吗？**
-   - 默认沿用 Gemini.app 界面中当前选中的模型，直接在 Gemini.app 对话框底部的模型选择器里切换即可。当前任务（Task）模式不支持单独调节思考强度（effort）。
-4. **为什么手动用 Gemini App 时总弹命令授权？用 GeminiDock 也会卡住吗？**
-   - 后台派活期间，GeminiDock 会自动识别并点击标准工具运行确认卡（`要运行吗` / `Do you want to run`），不会乱点其他系统弹窗；若命令涉及外网访问权限提示，仍会保留给人工确认以保证安全。
-5. **同时派多个任务本机扛得住吗？走代理会不会掉授权？**
-   - 推荐每个父目录预建 2–3 个复用槽位（默认单父目录上限 `MAX_IDLE_CONVS_PER_MOUNT=3`）。并发派发时仅投递瞬间串行排队，发出后多件任务在 Gemini 服务端并行跑，槽位全忙时会自动排队等待释放；
-   - 代理环境建议给 Google / Gemini 域名固定稳定节点，避免频繁跨区切换 IP 触发登录态失效或重新验证。
+- **合盖或休眠中断长任务**：在 Gemini.app **设置 → 任务** 开启「让此 Mac 保持唤醒状态以运行任务」；长批处理可在接电散热良好时另开终端跑 `caffeinate -dimsu`。
+- **多账号登录需要切号吗**：不需要，自动读取 `account_config` 当前激活账号并严格隔离目录；也可用 `GEMINI_APP_RUN_USER_ALIAS=user2` 显式指定。
+- **如何指定模型**：CLI 传 `--model Neon`、设置 `GEMINI_APP_DEFAULT_MODEL=Neon` 或在 MCP 中传 `model` 参数，后台零弹窗切换；不可用时自动恢复原模型并列出可选模型。
+- **如何彻底卸载**：运行 `bash uninstall.sh`（加 `--all` 同时清理各宿主中的 `gemini-app` / `colab-mcp` 配置与 Skill）。
 
----
-
-## 故障排查速查表
-
-| 现象 / 退出码 | 根因 | 解决方法 |
+| 现象 / 退出码 | 根因 | 处理方式 |
 | :--- | :--- | :--- |
-| **提示非 Apple Silicon 或 macOS < 15** | 官方 `/Applications/Gemini.app` 仅支持 M 系列芯片与 macOS 15+ | 无法在 Intel Mac 或旧系统运行；Windows / 其他平台可参考基于网页端的方案（如 [GemLatch](https://github.com/DicSeek/gemlatch)）。 |
-| **退出码 `10`**（缺少辅助功能权限） | 宿主应用或 `gemini-ax-helper` 未获 macOS TCC 授权，或宿主升级后旧授权失效 | 运行 `bash scripts/doctor.sh` 查看当前宿主应用名，在「辅助功能」里添加；若已在列表里请先点 **`-` 删除再重加**，必要时 `⌘Q` 重启宿主应用。 |
-| **系统弹窗「Apple 无法验证 gemini-ax-helper」** | 下载的压缩包预编译副本带 `com.apple.quarantine` 标记 | 运行 `xcode-select --install` 后重跑 `bash install.sh`，本机 `swiftc` 全新编译即可彻底消除。 |
-| **退出码 `13`**（目录未连 / 无空闲槽位） | 项目目录不在当前账号已连接父目录内，或尚未预建槽位 | 先在 Gemini App「设置 → 任务 → 关联的文件夹」添加父目录，再运行 `gemini-app-run prepare-pool --dir <父目录> --count 2`；多账号用户可跑 `geminidock check` 确认当前激活账号。 |
-| **退出码 `15`**（助手编译/运行失败） | 未装 `swiftc` 或二进制损坏 | 执行 `xcode-select --install` 后重跑 `bash install.sh`。 |
-| **GUI 宿主拉不起 `gemini-app` MCP** | GUI 应用默认最小 `PATH` 找不到 Python 或 CLI | 重新执行 `bash scripts/setup-agent.sh --agent <宿主>` 并 `⌘Q` 重启宿主应用。 |
-| **关联 `desktop-commander` 后日志报 `RegisterDevice code=13`** | 原始 25 工具（55KB）含 `$schema`/`anyOf`/空 `{}` 触发服务端校验报错 | 使用最新 `bash setup-mcp.sh`（清洗为 17 个标准工具、~9.6KB），在 Gemini App「自定义 → 连接器」移除旧项后重新关联即可。 |
-| **退出码 `16` / `17` / `124`**（未写完 / 超时） | 对话提前停止无 `DONE` 或超过 `--timeout` | 先读已生成的 `result.md`，通过 `geminidock status --all` 拿到 `conv_id` 后用 `--conv-id` 追问续跑。 |
-| **跑久了 App 变慢** | 侧边栏对话过多或长会话内存积累 | `gemini-app-run` 会在耗时明显升高时自动重启恢复；平时也可手动重启 Gemini App 并清理旧对话。 |
+| **非 Apple Silicon / macOS < 15** | 官方 `/Applications/Gemini.app` 仅支持 M 系列芯片与 macOS 15+ | Intel / Windows 无法跑核心模块；Windows 可看 [GemLatch](https://github.com/DicSeek/gemlatch)，Colab 扩展可单独使用 |
+| **退出码 `10`** | 宿主或 `gemini-ax-helper` 缺少辅助功能授权，或升级后签名失效 | 跑 `bash scripts/doctor.sh` 确认宿主名，在「辅助功能」里先 **`-` 删除再 `+` 重加** |
+| **Gatekeeper 拦截弹窗** | 预编译副本带 `com.apple.quarantine` 隔离标记 | 装 `xcode-select --install` 后重跑 `bash install.sh` 本机编译消除 |
+| **退出码 `13`** | 目录未连接、槽位全忙达到重试上限、或手动关闭了 Gemini.app | 在 Gemini 设置添加父目录并跑 `geminidock prepare-pool --dir <父目录> --count 2` |
+| **退出码 `14`（含 `MAYBE_SENT`）** | 已点发送但 UI 未及时清空，为防重复派发未再重试 | 先检查对应对话是否已收到任务，再决定追问或重派 |
+| **退出码 `16` / `17` / `124`** | 对话提前停顿无 `DONE` / 等人工确认超时 / 总超时 | 读已生成的 `result.md`，用 `geminidock status --all` 拿 `conv_id` 追问续跑 |
 
 ---
 
-## 安全与隐私边界
+## 文档导航
 
-- **纯本地运行**：无遥测、不上传配置、不外传密钥。运行时状态仅保存在 `/tmp/gemini-app-run-state` 与 `<项目>/.gemini-task/`。
-- **尊重 macOS 系统边界**：绝不绕过 macOS TCC 权限或 Gemini App 的 Security-Scoped Bookmark，辅助功能授权与文件夹连接均须用户本人在系统/App 界面中显式批准。
-- **限定范围的自动确认**：仅在已租用的自动化任务会话中自动点击标准工具运行确认卡（`要运行吗` / `Do you want to run`），不会乱点其他系统弹窗或无关按钮。
-- **仅限回环监听**：可选 `desktop-commander` 网关严格监听 `127.0.0.1`，并受 `0600` 权限的 32 字节随机 Bearer Key 保护。
+- **安装手册**：[docs/setup.md](./docs/setup.md) — Apple Silicon / macOS 15+、Gatekeeper、各宿主 TCC 权限矩阵与升级卸载
+- **宿主接入**：[docs/agents.md](./docs/agents.md) — Antigravity、Codex、Claude Code、Cursor 配置详情与派活技巧
+- **Colab GPU 扩展**：[docs/colab-mcp.md](./docs/colab-mcp.md) — 官方 `colab-mcp` 隔离部署、通用桥接层原理与合规边界
+- **联网与网关**：[docs/network-mcp.md](./docs/network-mcp.md) — `desktop-commander` 网关、17 工具 Schema 清洗与 v1.153+ 说明
+- **技术参考**：[docs/reference.md](./docs/reference.md) — 全部 CLI 子命令、退出码、环境变量、MCP Schema 与零弹窗架构
+- **配置样例**：[examples/](./examples/) — 任务书模板与各宿主配置示例
+- **更新日志**：[CHANGELOG.md](./CHANGELOG.md)
 
 ---
 
-## 详细文档导航
+## 参与贡献
 
-- [docs/setup.md](docs/setup.md) — macOS 安装手册（Apple Silicon / macOS 15+、Gatekeeper、各宿主 TCC 权限矩阵、升级与卸载）
-- [docs/agents.md](docs/agents.md) — Antigravity、Codex（CLI & ChatGPT 桌面端）、Claude Code、Cursor 接入指南
-- [docs/network-mcp.md](docs/network-mcp.md) — 联网能力、`desktop-commander` 网关、Schema 清洗与 Gemini App v1.153+ 说明
-- [docs/colab-mcp.md](docs/colab-mcp.md) — Google Colab GPU 算力扩展（官方 `colab-mcp` + 通用桥接层 + 合规边界）
-- [docs/reference.md](docs/reference.md) — 全部 CLI 子命令、退出码、环境变量、MCP Schema 与零弹窗架构原理
-- [examples/](examples/) — 开箱即用的任务书模板与各宿主 MCP 配置示例
-- [CHANGELOG.md](CHANGELOG.md) — 版本变更日志
+欢迎提交 Issue 与 Pull Request。提交前请确保本地通过原生 Swift 零警告编译、Shell 语法与 Bash 3.2 UTF-8 安全检查，以及系统自带 `/usr/bin/python3`（3.9+）下的全量单元测试（详见 [CI 工作流](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml)）。
 
-## 卸载
+---
 
-```bash
-bash uninstall.sh          # 卸载核心程序、软链与可选 LaunchAgent
-bash uninstall.sh --all    # 同时清理各宿主 Agent 中的 gemini-app MCP 与 Skill 配置
-```
+## Star History
+
+<a href="https://www.star-history.com/#hejingzhouai/geminidock&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=hejingzhouai/geminidock&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=hejingzhouai/geminidock&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=hejingzhouai/geminidock&type=Date" />
+  </picture>
+</a>
+
+---
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+基于 [MIT License](./LICENSE) 开源。

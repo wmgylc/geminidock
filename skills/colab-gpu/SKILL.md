@@ -1,42 +1,45 @@
 ---
 name: colab-gpu
-description: 通过官方 googlecolab/colab-mcp 与 GeminiDock 桥接层，将 Python 数据分析、GPU/TPU 模型训练、微调、评测、批量 ASR/OCR 或音视频处理任务卸载到 Google Colab Notebook 中执行。
+description: 通过官方 google-colab-cli（无头 GPU 模式）与 googlecolab/colab-mcp（浏览器 Notebook 模式），将 Python 数据分析、GPU/TPU 模型训练、微调、评测、批量 ASR/OCR 或音视频处理任务卸载到 Google Colab 执行。
 ---
 
-# 用 Google Colab 当 GPU 算力工作节点（`colab-mcp`）
+# 用 Google Colab 当无头 GPU 算力工作节点（`colab-mcp` + `colab` CLI）
 
-当用户需要把重算力 Python 脚本、PyTorch/JAX 实验、数据分析、批量媒体处理或需要 NVIDIA GPU / TPU 的任务卸载到 Google Colab 运行时，使用已配置的 `colab-mcp` 工具。
+当用户需要把重算力 Python 脚本、PyTorch/JAX 实验、数据分析、批量媒体处理或需要 NVIDIA GPU / TPU 的任务卸载到 Google Colab 运行时，优先使用**无头 GPU 模式**（纯后台、不弹浏览器），仅当用户明确要求在网页中可视化编辑 `.ipynb` 时才改用浏览器模式。
 
 ## 适用范围与合规红线
 
 - **适用**：
-  - 需要云端 GPU/TPU 的 Python 脚本执行、训练、微调、推理评测与 Benchmark；
+  - 需要云端 GPU（`T4` / `L4` / `G4` / `A100` / `H100`）或 TPU（`V5E1` / `V6E1`）的训练、微调、推理评测与 Benchmark；
   - 大体量数据处理、批量 OCR / 语音转写 / 音视频转码；
-  - 交互式 Notebook 编写、逐 Cell 调试与图表产出。
+  - 持久会话交互调试或一次性脚本离线批处理。
 - **禁止（违反 Google Colab 服务条款，会导致封号）**：
   - 不要在 Colab 上搭建常驻对外暴露的 LLM API 反代（如用 ngrok / cloudflared 把 Ollama / vLLM 暴露给外部调用）；
   - 不要编写绕过空闲断开的保活脚本（keep-alive / 模拟点击）。
 
-## 标准操作流程（兼容所有 MCP 宿主）
+## 模式一：无头 GPU 模式（默认首选，纯后台零弹窗）
 
-`colab-mcp` 通过 GeminiDock 桥接层同时暴露 4 个静态工具和原生动态工具。即使当前宿主客户端不支持 `notifications/tools/list_changed` 自动刷新工具列表，也始终可以通过静态工具稳定完成全流程：
+### 1. 检查登录与算力余额
+先调用 `colab_headless_status`（或终端跑 `colab whoami` / `colab sessions` / `colab usage`）：
+- 若 `authenticated` 为 `false`，提示用户在终端执行一次 `colab whoami`，打开打印的 Google 授权链接登录并粘贴授权码回终端（存入系统钥匙串后永久无头免登）。
 
-1. **检查或建立 Colab 连接**：
-   - 先调用 `colab_status` 看是否已连上浏览器中的 Colab 会话；
-   - 若 `connected` 为 `false`，调用 `colab_connect`（会打开系统默认浏览器访问 Colab 授权页并等待最多 60 秒）。
-   - 如果超时未连接，提示用户在刚打开的浏览器标签页登录 Google 账号并点击「允许连接」，确认后再重新调用 `colab_connect`。
+### 2. 一次性任务（推荐，跑完自动销毁防算力泄漏）
+调用 `colab_gpu_run`（底层 `colab run`）：
+- 传 `code`（行内 Python）或 `script_path`（本地 `.py` 绝对路径），按需指定 `gpu`（如 `"T4"` / `"L4"` / `"A100"`；免费账号优先 `"T4"` 或省略走 CPU）。
+- 默认 `keep=false`，执行完毕自动释放云端 VM。
 
-2. **确认运行时与工具参数**：
-   - `colab_connect` 成功后会直接返回已解锁的全部 Colab 工具及其 `inputSchema`（随时也可调用 `colab_list_tools` 重新获取）。
-   - 如任务需要 GPU/TPU，提醒用户在 Colab 网页右上角「代码执行程序 → 更改运行时类型」切换到目标 GPU/TPU，或先跑一个检测 cell（`!nvidia-smi`）确认显卡就绪。
+### 3. 多步交互 / 保留显存状态（持久会话）
+当需要多次迭代、装包或保留加载好的模型权重时：
+1. `colab_session_new(session="gpu1", gpu="T4")`（务必指定明确的 `session` 名）。
+2. 如需装依赖或传数据：`colab_file_op(session="gpu1", action="install", packages=["transformers"])` 或 `action="upload"` / `"download"` / `"ls"`。
+3. `colab_session_exec(session="gpu1", code=...)` 或 `file_path=...`（同一内核的 import 与变量跨调用持久保留，工作目录为 `/content`）。
+4. **任务完成后务必调用 `colab_session_stop(session="gpu1")`**（或 `all=true`）释放云端 VM，避免持续消耗算力单元。
 
-3. **写入并运行 Cell**：
-   - 通过 `colab_call_tool(name=..., arguments=...)` 调用已解锁的 Notebook 工具（常见如 `add_code_cell`、`run_code_cell`、`get_cells`、`update_cell`、`delete_cell`、`add_text_cell`，具体以 `colab_list_tools` 返回为准）。
-   - 耗时较长的训练或批处理 cell，调大 `colab_call_tool` 的 `timeout_sec`（默认 `300` 秒，最高 `1800` 秒）。
-   - 执行完毕后读取输出并整理关键指标、报错堆栈或产物路径返回给用户。
+> **常见排障**：
+> - `colab_session_new` 报 `400`：当前 Google 账号未开通该 GPU 档位（如免费账号申请 A100/H100），改用 `gpu="T4"` 或省略 `gpu` 使用 CPU。
+> - `401` / `403`：运行 `colab whoami` 检查登录态与 Scope（不要混淆 `colab auth`，那是给云端 VM 注入 GCP 凭据的）。
 
-## 常见排查
+## 模式二：浏览器 Notebook 模式（仅需可视化编辑网页 `.ipynb` 时使用）
 
-- **`colab_status` 报未找到 `colab-mcp`**：提示用户运行 `bash setup-colab.sh`。
-- **浏览器关闭或切走后报错断开**：重新调用 `colab_connect` 重新建立本地 WebSocket 握手。
-- **GPU 不可用**：检查 Colab 页面当前运行时类型是否为 GPU（默认新建空白笔记本常为 CPU）。
+1. 调用 `colab_status` 检查浏览器连接；未连接时调用 `colab_connect`（打开浏览器授权页，等待最多 60 秒）。
+2. 通过 `colab_list_tools` 获取已解锁工具，用 `colab_call_tool(name=..., arguments=...)` 操作 Cell（如 `add_code_cell`、`run_code_cell`、`get_cells`）。
