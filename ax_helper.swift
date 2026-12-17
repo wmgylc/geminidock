@@ -972,14 +972,24 @@ struct SidebarScrollSearchResult {
     var scrollBefore: Double?
 }
 
+func isSidebarItemMaterialized(_ el: AXUIElement) -> Bool {
+    guard let frame = axFrame(el) else { return false }
+    return frame.size.width > 0 && frame.size.height > 0
+}
+
 /// 在侧边栏查找目标会话：先查当前可视区；找不到时用 AXVerticalScrollBar 逐屏扫描（绝不截屏、不抢焦点、不切前台）。
 /// 调用方结束操作后须调用 restoreSidebarScrollPosition 还原滚动位置。
-func findSidebarConversationWithScroll(_ axApp: AXUIElement, convId: String) -> SidebarScrollSearchResult {
+func findSidebarConversationWithScroll(
+    _ axApp: AXUIElement,
+    convId: String,
+    requireVisibleFrame: Bool = false
+) -> SidebarScrollSearchResult {
     guard let mw = getMainWindow(axApp) else {
         return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
     }
     let scrollBefore = readSidebarScrollPos(mw)
-    if let direct = findSidebarConversationById(mw, convId: convId) {
+    if let direct = findSidebarConversationById(mw, convId: convId),
+       (!requireVisibleFrame || isSidebarItemMaterialized(direct.element)) {
         return SidebarScrollSearchResult(item: direct, scrolled: false, scrollBefore: scrollBefore)
     }
     guard let origPos = scrollBefore else {
@@ -1011,7 +1021,8 @@ func findSidebarConversationWithScroll(_ axApp: AXUIElement, convId: String) -> 
         didScroll = true
         usleep(kSidebarScrollSettleUs)
         guard let wAfter = getMainWindow(axApp) else { break }
-        if let found = findSidebarConversationById(wAfter, convId: convId) {
+        if let found = findSidebarConversationById(wAfter, convId: convId),
+           (!requireVisibleFrame || isSidebarItemMaterialized(found.element)) {
             _ = AXUIElementPerformAction(found.element, "AXScrollToVisible" as CFString)
             return SidebarScrollSearchResult(item: found, scrolled: didScroll, scrollBefore: scrollBefore)
         }
@@ -2217,73 +2228,44 @@ func openSidebarConversationContextMenu(
     convId: String,
     itemMatcher: (String, String) -> Bool
 ) -> AXUIElement? {
+    func isTargetConversationMenu(_ menu: AXUIElement, inTargetCell: Bool) -> Bool {
+        let mid = axString(menu, "AXIdentifier")
+        // 必须同时包含会话菜单特征项（重命名/Rename）与目标菜单项，避免误命中系统「编辑 -> 删除」菜单。
+        let hasConvIdentity = findMenuItemInMenu(menu, matcher: isRenameMenuItem) != nil
+        let hasTarget = hasConvIdentity && (findMenuItemInMenu(menu, matcher: itemMatcher) != nil)
+        let fw = Double(axFrame(menu)?.size.width ?? 0)
+        return isMatchingConversationContextMenu(
+            menuId: mid,
+            hasRenameItem: hasTarget,
+            frameWidth: fw,
+            targetConvId: convId,
+            inTargetCell: inTargetCell
+        )
+    }
+
     func findOpenContextMenu() -> AXUIElement? {
         if let parent = axParent(btnNow) {
             for child in axChildren(parent) {
-                if axString(child, kAXRoleAttribute) == "AXMenu" {
-                    let mid = axString(child, "AXIdentifier")
-                    let hasTarget = findMenuItemInMenu(child, matcher: itemMatcher) != nil
-                    let fw = Double(axFrame(child)?.size.width ?? 0)
-                    if isMatchingConversationContextMenu(
-                        menuId: mid,
-                        hasRenameItem: hasTarget,
-                        frameWidth: fw,
-                        targetConvId: convId,
-                        inTargetCell: true
-                    ) {
-                        return child
-                    }
+                if axString(child, kAXRoleAttribute) == "AXMenu", isTargetConversationMenu(child, inTargetCell: true) {
+                    return child
                 }
             }
         }
         if let mw = getMainWindow(axApp) {
             var menus: [AXUIElement] = []
             axFindAll(mw, maxDepth: kRenameMenuScanDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
-            for m in menus {
-                let mid = axString(m, "AXIdentifier")
-                let hasTarget = findMenuItemInMenu(m, matcher: itemMatcher) != nil
-                let fw = Double(axFrame(m)?.size.width ?? 0)
-                if isMatchingConversationContextMenu(
-                    menuId: mid,
-                    hasRenameItem: hasTarget,
-                    frameWidth: fw,
-                    targetConvId: convId,
-                    inTargetCell: false
-                ) {
-                    return m
-                }
+            for m in menus where isTargetConversationMenu(m, inTargetCell: false) {
+                return m
             }
         }
         for child in axChildren(axApp) {
-            if axString(child, kAXRoleAttribute) == "AXMenu" {
-                let mid = axString(child, "AXIdentifier")
-                let hasTarget = findMenuItemInMenu(child, matcher: itemMatcher) != nil
-                let fw = Double(axFrame(child)?.size.width ?? 0)
-                if isMatchingConversationContextMenu(
-                    menuId: mid,
-                    hasRenameItem: hasTarget,
-                    frameWidth: fw,
-                    targetConvId: convId,
-                    inTargetCell: false
-                ) {
-                    return child
-                }
+            if axString(child, kAXRoleAttribute) == "AXMenu", isTargetConversationMenu(child, inTargetCell: false) {
+                return child
             }
             var subMenus: [AXUIElement] = []
             axFindAll(child, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &subMenus)
-            for m in subMenus {
-                let mid = axString(m, "AXIdentifier")
-                let hasTarget = findMenuItemInMenu(m, matcher: itemMatcher) != nil
-                let fw = Double(axFrame(m)?.size.width ?? 0)
-                if isMatchingConversationContextMenu(
-                    menuId: mid,
-                    hasRenameItem: hasTarget,
-                    frameWidth: fw,
-                    targetConvId: convId,
-                    inTargetCell: false
-                ) {
-                    return m
-                }
+            for m in subMenus where isTargetConversationMenu(m, inTargetCell: false) {
+                return m
             }
         }
         return nil
@@ -3750,7 +3732,7 @@ if cmd == "rename-conv" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法重命名会话", conv_id: convId, renamed: false))
     }
     dismissStaleDialogs(axApp)
-    let search = findSidebarConversationWithScroll(axApp, convId: convId)
+    let search = findSidebarConversationWithScroll(axApp, convId: convId, requireVisibleFrame: true)
     func finishRename(_ res: JSONResult) -> Never {
         var out = res
         let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled)
@@ -4023,7 +4005,7 @@ if cmd == "delete-conv" {
         emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法删除会话", conv_id: convId, deleted: false))
     }
     dismissStaleDialogs(axApp)
-    let search = findSidebarConversationWithScroll(axApp, convId: convId)
+    let search = findSidebarConversationWithScroll(axApp, convId: convId, requireVisibleFrame: true)
     func finishDelete(_ res: JSONResult) -> Never {
         var out = res
         let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled)
