@@ -120,6 +120,30 @@ def get_pool_busy_retry_wait_sec() -> float:
     return DEFAULT_POOL_BUSY_RETRY_WAIT_SECS
 
 
+# ax_helper 在 code 11 等窗口/锁屏失败场景返回的诊断字段，派发或建槽失败时须透传至任务状态与错误日志便于排障
+AX_LOCK_DIAG_FIELDS = (
+    "screen_locked",
+    "display_asleep",
+    "password_required",
+    "keybag_lock_state",
+    "grace_remaining_sec",
+    "screen_saver_running",
+    "window_unavailable_reason",
+)
+
+
+def extract_ax_lock_diagnostics(resp: dict | None) -> dict:
+    if not isinstance(resp, dict):
+        return {}
+    return {k: resp[k] for k in AX_LOCK_DIAG_FIELDS if k in resp and resp[k] is not None}
+
+
+def format_ax_lock_diagnostics(diag: dict) -> str:
+    if not diag:
+        return ""
+    return ", ".join(f"{k}={diag[k]}" for k in AX_LOCK_DIAG_FIELDS if k in diag)
+
+
 def is_maybe_sent(resp):
     """发送后未能确认、但任务可能已经发出（ax_helper 返回的错误带 MAYBE_SENT 标记）。
 
@@ -228,9 +252,9 @@ QUALITY_REQUIRED_SECTIONS = ("结果", "改动", "验证", "没做完", "要我�
 MODEL_TIER_HEAVY_MARKERS = ("[重]", "[方案]")
 # 依据: MCP 发起的对话统一使用 [MCP] 前缀，便于侧栏识别与过期自动清理
 MCP_CONV_PREFIX = "[MCP]"
-# 依据: 用户要求超过 1 天(86400s)未活跃的 [MCP] 对话自动删除
-DEFAULT_MCP_STALE_SEC = 24 * 3600.0
-MIN_MCP_STALE_SEC = 0.2
+# 依据: 用户要求任务完成后快速清理，兜底轮询超过 5 分钟(300s)未活跃的 MCP 对话自动删除
+DEFAULT_MCP_STALE_SEC = 5 * 60.0
+MIN_MCP_STALE_SEC = 0.0
 
 # 退出码约定:
 # 0   - 成功 (result.md 出现末行 DONE)
@@ -827,7 +851,7 @@ def inspect_composer_draft(include_text: bool = False) -> tuple[bool, int, str]:
     if include_text:
         cmd.append("--include-draft")
     try:
-        code, data = run_helper_json(cmd, timeout_sec=5.0)
+        code, data = run_helper_json(cmd, timeout_sec=10.0)
     except Exception:
         return False, 0, ""
     if code != 0 or not isinstance(data, dict):
@@ -1337,7 +1361,7 @@ def detect_brief_model_tier(brief_path: Path) -> str:
 
 def probe_model_tier() -> dict:
     """只读探测 Gemini.app 当前模型/思考档位；若 AX 不可读则返回 model_readable=False，绝不猜测。"""
-    code, data = run_helper_json(["read-model"], timeout_sec=min(5.0, get_helper_call_timeout_sec()))
+    code, data = run_helper_json(["read-model"], timeout_sec=min(10.0, get_helper_call_timeout_sec()))
     if code == 0 and data.get("ok"):
         return {
             "model_readable": bool(data.get("model_readable", False)),
@@ -1514,9 +1538,9 @@ def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
 
 
 def build_pool_slot_title(mount_dir: str) -> str:
-    """构造预建复用槽位默认标题，确保以 [MCP] 开头且不超过 28 字。"""
+    """构造预建复用槽位默认标题，不超过 28 字（不再添加 [MCP] 前缀）。"""
     name = Path(mount_dir).name or "默认"
-    return f"{MCP_CONV_PREFIX} 空闲槽位·{name}"[:MAX_CONV_TITLE_CHARS]
+    return f"空闲槽位·{name}"[:MAX_CONV_TITLE_CHARS]
 
 
 def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool, str]:
@@ -1693,6 +1717,7 @@ def cmd_cleanup_mcp(args) -> int:
     else:
         stale_sec = get_mcp_stale_sec()
     dry_run = bool(getattr(args, "dry_run", False))
+    target_cid = (getattr(args, "conv_id", None) or "").strip()
 
     with fair_lock("cleanup-mcp", LOCK_PRIORITY_LOW):
         code, data = run_helper_json(["list-convs"])
@@ -1741,7 +1766,15 @@ def cmd_cleanup_mcp(args) -> int:
                 continue
             live_ids.add(cid)
             live_title = str(item.get("title") or "").strip()
-            if not live_title.startswith(MCP_CONV_PREFIX):
+            is_registered = cid in reg_convs
+            has_mcp_prefix = live_title.startswith(MCP_CONV_PREFIX)
+            if target_cid:
+                if cid != target_cid:
+                    continue
+                if not (is_registered or has_mcp_prefix or cid in pool_convs):
+                    kept.append({"conv_id": cid, "title": live_title, "reason": "not_mcp_managed"})
+                    continue
+            elif not (is_registered or has_mcp_prefix):
                 continue
 
             pool_entry = pool_convs.get(cid) if isinstance(pool_convs.get(cid), dict) else {}
@@ -1791,17 +1824,12 @@ def cmd_cleanup_mcp(args) -> int:
                 kept.append({"conv_id": cid, "title": live_title, "reason": "within_retention", "idle_sec": round(idle_sec, 1)})
                 continue
 
-            # 删前再次确认侧栏实时标题开头严格为 [MCP]
-            if not live_title.startswith(MCP_CONV_PREFIX):
-                kept.append({"conv_id": cid, "title": live_title, "reason": "prefix_mismatch"})
-                continue
-
             if dry_run:
                 deleted.append({"conv_id": cid, "title": live_title, "idle_sec": round(idle_sec, 1), "dry_run": True})
                 continue
 
             d_code, d_resp = run_helper_json(
-                ["delete-conv", "--conv-id", cid, "--require-prefix", MCP_CONV_PREFIX],
+                ["delete-conv", "--conv-id", cid],
                 timeout_sec=RENAME_HELPER_TIMEOUT_SEC + 10.0,
             )
             if d_code == 0 and d_resp.get("ok") and d_resp.get("deleted"):
@@ -2113,7 +2141,12 @@ def cmd_check(_args) -> int:
         connected = data.get("connected_folders") or []
         print(f"  已连接目录数: {len(connected)}")
         if data.get("screen_locked"):
-            print("  屏幕状态: 已锁屏（锁屏状态下 WindowServer 不暴露主窗口，派发将返回退出码 11）")
+            if data.get("password_required") is False:
+                rem = data.get("grace_remaining_sec")
+                rem_note = f"，剩余约 {rem}s" if isinstance(rem, int) else ""
+                print(f"  屏幕状态: 免密屏保/熄屏宽限期（派发前将尝试安全唤醒解除护盾{rem_note}）")
+            else:
+                print("  屏幕状态: 已锁屏（锁屏状态下 WindowServer 不暴露主窗口，派发将返回退出码 11）")
         elif data.get("display_asleep"):
             print("  屏幕状态: 显示器息屏（派发前将尝试自动唤醒）")
         rec = data.get("recommended_roots") or {}
@@ -2582,7 +2615,9 @@ def cmd_prepare_pool(args) -> int:
                 suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
                 print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
             else:
-                eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}")
+                diag = extract_ax_lock_diagnostics(data)
+                diag_note = f" [{format_ax_lock_diagnostics(diag)}]" if diag else ""
+                eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}{diag_note}")
                 return code if code != 0 else 13
     return 0 if created == count else 13
 
@@ -2712,8 +2747,6 @@ def cmd_run(args) -> int:
     mcp_managed = bool(getattr(args, "mcp_managed", False) or os.environ.get("GEMINI_APP_MCP_MANAGED") == "1")
     if not conv_title and line_name:
         conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
-    if mcp_managed and conv_title and not conv_title.startswith(MCP_CONV_PREFIX):
-        conv_title = f"{MCP_CONV_PREFIX} {conv_title}"[:MAX_CONV_TITLE_CHARS]
     rename_ok = False
     rename_err = ""
     state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
@@ -2829,10 +2862,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                healthy, h_code, h_err, _ = check_conv_health_locked(target_conv_id, pool)
+                healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
                 if not healthy:
                     code = h_code
                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
+                    resp.update(extract_ax_lock_diagnostics(h_data))
                 else:
                     rem_dispatch = dispatch_deadline_ts - time.time()
                     if rem_dispatch <= 0:
@@ -2910,6 +2944,7 @@ def cmd_run(args) -> int:
                                         save_pool(pool)
                                 err_f = f"{raw_err}，请改用新派"
                             resp = {"ok": False, "code": code, "error": err_f, "conv_id": target_conv_id}
+                            resp.update(extract_ax_lock_diagnostics(c_resp))
     else:
         pool_busy_retries = 0
         max_pool_busy_retries = get_max_pool_busy_retries()
@@ -3156,6 +3191,7 @@ def cmd_run(args) -> int:
     if code != 0 or not resp.get("ok"):
         release_pool_lease(leased_conv_id, my_pid, last_done=False, last_outcome="failed")
         err_msg = resp.get("error") or f"派发任务失败（退出码 {code}）"
+        diag = extract_ax_lock_diagnostics(resp)
         state["status"] = "failed"
         state["app_state"] = "failed"
         state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -3163,8 +3199,11 @@ def cmd_run(args) -> int:
         state["exit_code"] = code if code != 0 else 14
         state["redispatch_count"] = redispatch_count
         state["elapsed_sec"] = round(time.time() - started_ts, 2)
+        if diag:
+            state.update(diag)
         save_state(state_file, state)
-        eprint(f"派发失败（退出码 {state['exit_code']}）：{err_msg}")
+        diag_note = f" [{format_ax_lock_diagnostics(diag)}]" if diag else ""
+        eprint(f"派发失败（退出码 {state['exit_code']}）：{err_msg}{diag_note}")
         return state["exit_code"]
 
     fg_sec = float(resp.get("foreground_sec", 0.0) or 0.0)
