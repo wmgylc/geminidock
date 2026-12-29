@@ -184,8 +184,8 @@ EXTEND_ACTIVE_WINDOW_SEC = 600.0
 RESERVE_SECONDS = 2 * 60 * 60
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
-# 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
-RENAME_HELPER_TIMEOUT_SEC = 10.0
+# 依据: 实测侧栏历史较多时单次重命名约 10-12 秒，20 秒上限可避免预建槽位擦边超时
+RENAME_HELPER_TIMEOUT_SEC = 20.0
 # 侧栏编号取运行目录名生成的 4 位短号
 APP_TAG_LEN = 4
 # 依据: 任务书约定仍在产出时每次自动延长 30 分钟(1800 秒)
