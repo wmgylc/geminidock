@@ -6,7 +6,6 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -22,9 +21,6 @@ CLI_BIN = Path(
     or (str(_DEFAULT_BIN) if _DEFAULT_BIN.exists() else (shutil.which("gemini-app-run") or str(_DEFAULT_BIN)))
 )
 STATE_DIR = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
-MCP_CONV_PREFIX = "[MCP]"
-MAX_CONV_TITLE_CHARS = 28
-AUTO_CLEANUP_INTERVAL_SEC = 300.0
 
 _STANDARD_PATHS = [
     "/opt/homebrew/bin",
@@ -95,7 +91,6 @@ TOOLS = [
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
-                "title": {"type": "string", "description": "可选对话标题（自动确保以 [MCP] 开头）"},
                 "timeout": {"type": "number", "description": "后台任务自身总超时（分钟），默认 15", "default": 15},
                 "timeout_min": {
                     "type": "number",
@@ -210,90 +205,6 @@ def _find_conv_id_for_result(result_path: str) -> str:
     return ""
 
 
-def _format_mcp_conv_title(project_dir: str, brief_text: str, explicit_title: str = "") -> str:
-    """构造侧栏会话标题，严格不超过 28 字（不再添加 [MCP] 前缀）。"""
-    raw = " ".join(str(explicit_title or "").split()).strip()
-    if raw:
-        return raw[:MAX_CONV_TITLE_CHARS]
-
-    summary = ""
-    for line in str(brief_text or "").splitlines():
-        cleaned = re.sub(r"^(?:[#>*\-\s]+|\[重\]\s*|\[方案\]\s*)+", "", line).strip()
-        if cleaned:
-            summary = " ".join(cleaned.split())
-            break
-    if not summary:
-        summary = Path(project_dir).name or "任务"
-    return summary[:MAX_CONV_TITLE_CHARS]
-
-
-def _mcp_registry_path() -> Path:
-    if os.environ.get("GEMINI_APP_RUN_STATE_DIR", "").strip() or STATE_DIR != Path("/tmp/gemini-app-run-state"):
-        return STATE_DIR / "mcp_conversations.json"
-    return Path.home() / ".local" / "state" / "geminidock" / "mcp_conversations.json"
-
-
-def _trigger_conv_cleanup(conv_id: str) -> None:
-    """任务完成后后台顺手删除对应的 MCP 会话，不阻塞当前 MCP 返回。"""
-    if os.environ.get("GEMINI_APP_MCP_AUTO_CLEANUP", "1").strip() in ("0", "false", "no"):
-        return
-    cid = (conv_id or "").strip()
-    if not cid or not CLI_BIN.exists():
-        return
-    try:
-        p = subprocess.Popen(
-            [str(CLI_BIN), "cleanup-mcp", "--conv-id", cid, "--max-idle-sec", "0"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=_subprocess_env(),
-        )
-        threading.Thread(target=_reap_detached_proc, args=(p,), daemon=True).start()
-    except OSError:
-        pass
-
-
-def _cleanup_polling_loop() -> None:
-    """每 5 分钟后台轮询兜底清理过期 MCP 对话。"""
-    while True:
-        time.sleep(AUTO_CLEANUP_INTERVAL_SEC)
-        try:
-            _maybe_trigger_stale_mcp_cleanup()
-        except Exception:
-            pass
-
-
-def _maybe_trigger_stale_mcp_cleanup() -> None:
-    """后台节流触发过期 MCP 对话清理（每 5 分钟最多一次），不阻塞当前 MCP 调用。"""
-    if os.environ.get("GEMINI_APP_MCP_AUTO_CLEANUP", "1").strip() in ("0", "false", "no"):
-        return
-    if not CLI_BIN.exists():
-        return
-    reg_path = _mcp_registry_path()
-    last_ts = 0.0
-    if reg_path.is_file():
-        try:
-            data = json.loads(reg_path.read_text(encoding="utf-8"))
-            last_ts = float(data.get("last_cleanup_ts") or 0.0)
-        except Exception:
-            last_ts = 0.0
-    if time.time() - last_ts < AUTO_CLEANUP_INTERVAL_SEC:
-        return
-    try:
-        p = subprocess.Popen(
-            [str(CLI_BIN), "cleanup-mcp"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=_subprocess_env(),
-        )
-        threading.Thread(target=_reap_detached_proc, args=(p,), daemon=True).start()
-    except OSError:
-        pass
-
-
 def _read_text_safe(path_str: str) -> str:
     if not path_str:
         return ""
@@ -365,9 +276,7 @@ def _run_dispatch(
     background: bool = False,
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
-    title: str = "",
 ) -> dict:
-    _maybe_trigger_stale_mcp_cleanup()
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
     briefs_dir.mkdir(parents=True, exist_ok=True)
@@ -381,16 +290,11 @@ def _run_dispatch(
     out_path = logs_dir / f"out-{stamp}.log"
     log_path = logs_dir / f"run-{stamp}.log"
 
-    cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout), "--mcp-managed"]
+    cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)]
     if conv_id:
         cmd.extend(["--conv-id", conv_id])
-    else:
-        cmd.extend(["--conv-title", _format_mcp_conv_title(project_dir, brief_text, title)])
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
-
-    env = _subprocess_env()
-    env["GEMINI_APP_MCP_MANAGED"] = "1"
 
     out_file = out_path.open("w", encoding="utf-8")
     log_file = log_path.open("w", encoding="utf-8")
@@ -401,7 +305,7 @@ def _run_dispatch(
             stdout=out_file,
             stderr=log_file,
             text=True,
-            env=env,
+            env=_subprocess_env(),
             start_new_session=True,
         )
     finally:
@@ -479,8 +383,6 @@ def _run_dispatch(
     }
     if task_meta.get("model_tier"):
         payload["model_tier"] = str(task_meta["model_tier"])
-    if found_cid:
-        _trigger_conv_cleanup(found_cid)
     return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
 
@@ -503,7 +405,6 @@ def _find_task_by_id(tid: str) -> dict:
 
 
 def _run_status(show_all: bool = False, task_id: str = "") -> dict:
-    _maybe_trigger_stale_mcp_cleanup()
     tid = (task_id or "").strip()
     if tid:
         meta = _find_task_by_id(tid)
@@ -542,8 +443,6 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
         }
         if meta.get("model_tier"):
             payload["model_tier"] = str(meta["model_tier"])
-        if status_val in ("done", "partial", "failed", "timeout", "exited") and meta.get("conv_id"):
-            _trigger_conv_cleanup(str(meta["conv_id"]))
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
 
     cmd = [str(CLI_BIN), "status"]
@@ -597,7 +496,6 @@ def handle_request(req: dict) -> dict | None:
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
-                    title=str(args.get("title") or ""),
                 )
             elif name == "followup":
                 res = _run_dispatch(
@@ -644,7 +542,6 @@ def _dispatch_worker(req: dict) -> None:
 
 def main() -> int:
     # 轻量并发处理 tools/call，确保长时 dispatch/followup 等待期间同一 stdio 连接上的 status/ping 立即响应
-    threading.Thread(target=_cleanup_polling_loop, daemon=True).start()
     with concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-worker") as pool:
         for raw in sys.stdin:
             line = raw.strip()

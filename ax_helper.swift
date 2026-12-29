@@ -61,14 +61,6 @@ let kRenameMenuItemDepth = 8 // 依据: AXMenu 内部扫描 AXMenuItem 的深度
 let kRenameParentMaxHops = 3 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找行容器与更多按钮的最大层数
 let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入框轮询间隔 40ms，兼顾响应速度与 AX IPC 开销
 
-struct SidebarConvSummary: Codable {
-    var conv_id: String
-    var title: String
-    var sidebar_desc: String
-    var busy: Bool
-    var needs_attention: Bool
-}
-
 struct JSONResult: Codable {
     var ok: Bool
     var code: Int
@@ -109,9 +101,7 @@ struct JSONResult: Codable {
     var stopped: Bool?
     var tool_allowed: String?
     var renamed: Bool?
-    var deleted: Bool?
     var conv_title: String?
-    var conversations: [SidebarConvSummary]?
     var model_tier: String?
     var model_readable: Bool?
     var model_changed: Bool?
@@ -1617,57 +1607,37 @@ struct SidebarScrollSearchResult {
     var scrollBefore: Double?
 }
 
-func isSidebarItemMaterialized(_ el: AXUIElement) -> Bool {
-    guard let frame = axFrame(el) else { return false }
-    return frame.size.width > 0 && frame.size.height > 0
-}
-
-/// 纯函数：生成侧边栏滚动位置序列；当当前不在顶部时优先回到 0.0 向上扫描，再向下扫到底部，避免顶部新会话被尾部历史拖超时。
-func buildSidebarScrollTargets(
-    origPos: Double,
-    step: Double = kSidebarScrollStep,
-    maxSteps: Int = kSidebarMaxScrollSteps
-) -> [Double] {
-    var targets: [Double] = []
-    let safeStep = max(0.01, step)
-    if origPos > 0.0 && targets.count < maxSteps {
-        var topPos = 0.0
-        while topPos < origPos && targets.count < maxSteps {
-            targets.append(topPos)
-            topPos += safeStep
-        }
-    }
-    var pos = origPos + safeStep
-    while pos < 1.0 && targets.count < maxSteps {
-        targets.append(pos)
-        pos += safeStep
-    }
-    if origPos < 1.0 && targets.count < maxSteps {
-        targets.append(1.0)
-    }
-    return targets
-}
-
 /// 在侧边栏查找目标会话：先查当前可视区；找不到时用 AXVerticalScrollBar 逐屏扫描（绝不截屏、不抢焦点、不切前台）。
 /// 调用方结束操作后须调用 restoreSidebarScrollPosition 还原滚动位置。
-func findSidebarConversationWithScroll(
-    _ axApp: AXUIElement,
-    convId: String,
-    requireVisibleFrame: Bool = false
-) -> SidebarScrollSearchResult {
+func findSidebarConversationWithScroll(_ axApp: AXUIElement, convId: String) -> SidebarScrollSearchResult {
     guard let mw = getMainWindow(axApp) else {
         return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
     }
     let scrollBefore = readSidebarScrollPos(mw)
-    if let direct = findSidebarConversationById(mw, convId: convId),
-       (!requireVisibleFrame || isSidebarItemMaterialized(direct.element)) {
+    if let direct = findSidebarConversationById(mw, convId: convId) {
         return SidebarScrollSearchResult(item: direct, scrolled: false, scrollBefore: scrollBefore)
     }
     guard let origPos = scrollBefore else {
         return SidebarScrollSearchResult(item: nil, scrolled: false, scrollBefore: nil)
     }
 
-    let targets = buildSidebarScrollTargets(origPos: origPos)
+    // 生成全量扫描位置序列：先从当前位置向下到底，再从顶部回到当前位置，覆盖 [0.0, 1.0] 全范围
+    var targets: [Double] = []
+    var pos = origPos + kSidebarScrollStep
+    while pos < 1.0 && targets.count < kSidebarMaxScrollSteps {
+        targets.append(pos)
+        pos += kSidebarScrollStep
+    }
+    if origPos < 1.0 && targets.count < kSidebarMaxScrollSteps {
+        targets.append(1.0)
+    }
+    if origPos > 0.0 && targets.count < kSidebarMaxScrollSteps {
+        var topPos = 0.0
+        while topPos < origPos && targets.count < kSidebarMaxScrollSteps {
+            targets.append(topPos)
+            topPos += kSidebarScrollStep
+        }
+    }
 
     var didScroll = false
     for target in targets {
@@ -1676,8 +1646,7 @@ func findSidebarConversationWithScroll(
         didScroll = true
         usleep(kSidebarScrollSettleUs)
         guard let wAfter = getMainWindow(axApp) else { break }
-        if let found = findSidebarConversationById(wAfter, convId: convId),
-           (!requireVisibleFrame || isSidebarItemMaterialized(found.element)) {
+        if let found = findSidebarConversationById(wAfter, convId: convId) {
             _ = AXUIElementPerformAction(found.element, "AXScrollToVisible" as CFString)
             return SidebarScrollSearchResult(item: found, scrolled: didScroll, scrollBefore: scrollBefore)
         }
@@ -1711,7 +1680,8 @@ func selectReusableMountedConversation(
     _ axApp: AXUIElement,
     mountCanonical: String,
     preferredConvIds: [String],
-    excludedConvIds: Set<String>
+    excludedConvIds: Set<String>,
+    allowExtraScan: Bool = true
 ) -> ReuseSelectionOutcome {
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
         return ReuseSelectionOutcome(
@@ -1752,20 +1722,22 @@ func selectReusableMountedConversation(
     }
 
     // 2. 其次扫描侧边栏其他未排除的空闲自动化会话（仅限最多 kMaxReuseScanCandidates 条）
-    var extraCount = 0
-    for it in allItems {
-        if seen.contains(it.id) { continue }
-        if excludedConvIds.contains(it.id) {
-            continue
+    if allowExtraScan {
+        var extraCount = 0
+        for it in allItems {
+            if seen.contains(it.id) { continue }
+            if excludedConvIds.contains(it.id) {
+                continue
+            }
+            if isSidebarItemBusyOrNeedsAttention(it.desc) {
+                skippedBusy += 1
+                continue
+            }
+            orderedCandidates.append((it, false))
+            seen.insert(it.id)
+            extraCount += 1
+            if extraCount >= kMaxReuseScanCandidates { break }
         }
-        if isSidebarItemBusyOrNeedsAttention(it.desc) {
-            skippedBusy += 1
-            continue
-        }
-        orderedCandidates.append((it, false))
-        seen.insert(it.id)
-        extraCount += 1
-        if extraCount >= kMaxReuseScanCandidates { break }
     }
 
     for cand in orderedCandidates {
@@ -2792,174 +2764,6 @@ func isMatchingConversationContextMenu(
     return frameWidth > 0 && hasRenameItem
 }
 
-func extractSidebarConversationTitle(_ rawDesc: String, fallbackTitle: String = "") -> String {
-    let raw = rawDesc.trimmingCharacters(in: .whitespacesAndNewlines)
-    let source = raw.isEmpty ? fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines) : raw
-    if source.isEmpty { return "" }
-    let statusSuffixes = [
-        "进行中", "正在", "需要注意", "准备就绪", "已完成", "已停止",
-        "in progress", "running", "needs attention", "ready", "completed", "stopped",
-    ]
-    let quotePairs: [(String, String)] = [("“", "”"), ("\"", "\"")]
-    for (openQ, closeQ) in quotePairs {
-        if source.hasPrefix(openQ),
-           let closeRange = source.range(of: closeQ, options: .backwards, range: source.index(after: source.startIndex)..<source.endIndex) {
-            let tail = String(source[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanTail = tail.trimmingCharacters(in: CharacterSet(charactersIn: "，, ")).lowercased()
-            let hasStatusTail = !cleanTail.isEmpty && (
-                isSidebarItemBusyOrNeedsAttention(tail) ||
-                statusSuffixes.contains { cleanTail.hasPrefix($0) }
-            )
-            if hasStatusTail {
-                let inner = String(source[source.index(after: source.startIndex)..<closeRange.lowerBound])
-                return inner.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
-    }
-    return source
-}
-
-func isDeleteMenuItem(title: String, desc: String) -> Bool {
-    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
-    let tl = t.lowercased()
-    let dl = d.lowercased()
-    if t.contains("所有") || d.contains("所有") || tl.contains("all") || dl.contains("all") {
-        return false
-    }
-    return t == "删除" || d == "删除" || tl == "delete" || dl == "delete" ||
-           t == "删除对话" || d == "删除对话" || tl == "delete chat" || dl == "delete chat"
-}
-
-func isDeleteConfirmButton(id: String, title: String, desc: String, enabled: Bool?) -> Bool {
-    if enabled == false { return false }
-    let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    let idLower = idTrim.lowercased()
-    if idTrim == "tab_stop_删除" || idLower == "tab_stop_delete" {
-        return true
-    }
-    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
-    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    let vals = Set([d, t, d.lowercased(), t.lowercased()])
-    if !vals.isDisjoint(with: ["取消", "cancel"]) { return false }
-    return !vals.isDisjoint(with: ["删除", "确认删除", "delete", "delete chat"])
-}
-
-func findMenuItemInMenu(_ menu: AXUIElement, matcher: (String, String) -> Bool) -> AXUIElement? {
-    var items: [AXUIElement] = []
-    axFindAll(menu, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
-    for it in items {
-        let t = axString(it, kAXTitleAttribute)
-        let d = axString(it, kAXDescriptionAttribute)
-        if matcher(t, d) {
-            return it
-        }
-    }
-    return nil
-}
-
-func findSidebarMoreButton(_ convBtn: AXUIElement) -> AXUIElement? {
-    var cur: AXUIElement? = convBtn
-    for _ in 0..<kRenameParentMaxHops {
-        guard let parent = cur.flatMap({ axParent($0) }) else { break }
-        let role = axString(parent, kAXRoleAttribute)
-        if role == "AXOutline" || role == "AXScrollArea" { break }
-        var candidates: [AXUIElement] = []
-        axFindAll(parent, maxDepth: kRenameParentMaxHops, pred: { el in
-            if CFEqual(el, convBtn) { return false }
-            let r = axString(el, kAXRoleAttribute)
-            if r == "AXMenuButton" { return true }
-            guard r == "AXButton" else { return false }
-            let id = axString(el, "AXIdentifier").lowercased()
-            let desc = axString(el, kAXDescriptionAttribute).lowercased()
-            let title = axString(el, kAXTitleAttribute).lowercased()
-            let help = axString(el, kAXHelpAttribute).lowercased()
-            let all = "\(id) \(desc) \(title) \(help)"
-            return all.contains("more") || all.contains("menu") || all.contains("options") ||
-                   all.contains("ellipsis") || all.contains("更多") || all.contains("选项") || all.contains("菜单")
-        }, out: &candidates)
-        if let first = candidates.first {
-            return first
-        }
-        cur = parent
-    }
-    return nil
-}
-
-func openSidebarConversationContextMenu(
-    _ axApp: AXUIElement,
-    btnNow: AXUIElement,
-    convId: String,
-    itemMatcher: (String, String) -> Bool
-) -> AXUIElement? {
-    func isTargetConversationMenu(_ menu: AXUIElement, inTargetCell: Bool) -> Bool {
-        let mid = axString(menu, "AXIdentifier")
-        // 必须同时包含会话菜单特征项（重命名/Rename）与目标菜单项，避免误命中系统「编辑 -> 删除」菜单。
-        let hasConvIdentity = findMenuItemInMenu(menu, matcher: isRenameMenuItem) != nil
-        let hasTarget = hasConvIdentity && (findMenuItemInMenu(menu, matcher: itemMatcher) != nil)
-        let fw = Double(axFrame(menu)?.size.width ?? 0)
-        return isMatchingConversationContextMenu(
-            menuId: mid,
-            hasRenameItem: hasTarget,
-            frameWidth: fw,
-            targetConvId: convId,
-            inTargetCell: inTargetCell
-        )
-    }
-
-    func findOpenContextMenu() -> AXUIElement? {
-        if let parent = axParent(btnNow) {
-            for child in axChildren(parent) {
-                if axString(child, kAXRoleAttribute) == "AXMenu", isTargetConversationMenu(child, inTargetCell: true) {
-                    return child
-                }
-            }
-        }
-        if let mw = getMainWindow(axApp) {
-            var menus: [AXUIElement] = []
-            axFindAll(mw, maxDepth: kRenameMenuScanDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
-            for m in menus where isTargetConversationMenu(m, inTargetCell: false) {
-                return m
-            }
-        }
-        for child in axChildren(axApp) {
-            if axString(child, kAXRoleAttribute) == "AXMenu", isTargetConversationMenu(child, inTargetCell: false) {
-                return child
-            }
-            var subMenus: [AXUIElement] = []
-            axFindAll(child, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &subMenus)
-            for m in subMenus where isTargetConversationMenu(m, inTargetCell: false) {
-                return m
-            }
-        }
-        return nil
-    }
-
-    var openedMenu: AXUIElement? = nil
-    if let moreBtn = findSidebarMoreButton(btnNow) {
-        _ = axPress(moreBtn)
-        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
-            openedMenu = findOpenContextMenu()
-            return openedMenu != nil
-        }
-    }
-    if openedMenu == nil {
-        _ = AXUIElementPerformAction(btnNow, kAXShowMenuAction as CFString)
-        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
-            openedMenu = findOpenContextMenu()
-            return openedMenu != nil
-        }
-    }
-    if openedMenu == nil, let parent = axParent(btnNow) {
-        _ = AXUIElementPerformAction(parent, kAXShowMenuAction as CFString)
-        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
-            openedMenu = findOpenContextMenu()
-            return openedMenu != nil
-        }
-    }
-    return openedMenu
-}
-
 if cmd == "self-test-rename-fixture" {
     var mode = ""
     var convId = ""
@@ -2971,7 +2775,6 @@ if cmd == "self-test-rename-fixture" {
     var btnTitle = ""
     var btnDesc = ""
     var btnEnabled: Bool? = nil
-    var scrollPos: Double = 0.0
     var i = 1
     while i < args.count {
         if args[i] == "--mode", i + 1 < args.count {
@@ -2994,16 +2797,9 @@ if cmd == "self-test-rename-fixture" {
             btnDesc = args[i + 1]; i += 2
         } else if args[i] == "--enabled", i + 1 < args.count {
             btnEnabled = (args[i + 1] == "1" || args[i + 1] == "true"); i += 2
-        } else if args[i] == "--scroll-pos", i + 1 < args.count {
-            scrollPos = Double(args[i + 1]) ?? 0.0; i += 2
         } else {
             i += 1
         }
-    }
-    if mode == "scroll-targets" {
-        let targets = buildSidebarScrollTargets(origPos: scrollPos)
-        let formatted = targets.map { String(format: "%.3f", $0) }.joined(separator: ",")
-        emitAndExit(JSONResult(ok: true, code: 0, message: formatted))
     }
     let matched: Bool
     if mode == "menu" {
@@ -3025,45 +2821,6 @@ if cmd == "self-test-rename-fixture" {
         message: matched ? "matched" : "not_matched",
         renamed: matched
     ))
-}
-
-if cmd == "self-test-delete-fixture" {
-    var mode = ""
-    var btnId = ""
-    var btnTitle = ""
-    var btnDesc = ""
-    var btnEnabled: Bool? = nil
-    var prefix = "[MCP]"
-    var i = 1
-    while i < args.count {
-        if args[i] == "--mode", i + 1 < args.count {
-            mode = args[i + 1]; i += 2
-        } else if args[i] == "--id", i + 1 < args.count {
-            btnId = args[i + 1]; i += 2
-        } else if args[i] == "--title", i + 1 < args.count {
-            btnTitle = args[i + 1]; i += 2
-        } else if args[i] == "--desc", i + 1 < args.count {
-            btnDesc = args[i + 1]; i += 2
-        } else if args[i] == "--enabled", i + 1 < args.count {
-            btnEnabled = (args[i + 1] == "1" || args[i + 1] == "true"); i += 2
-        } else if args[i] == "--prefix", i + 1 < args.count {
-            prefix = args[i + 1]; i += 2
-        } else {
-            i += 1
-        }
-    }
-    if mode == "menu-item" {
-        let matched = isDeleteMenuItem(title: btnTitle, desc: btnDesc)
-        emitAndExit(JSONResult(ok: true, code: 0, message: matched ? "matched" : "not_matched", deleted: matched))
-    } else if mode == "confirm" {
-        let matched = isDeleteConfirmButton(id: btnId, title: btnTitle, desc: btnDesc, enabled: btnEnabled)
-        emitAndExit(JSONResult(ok: true, code: 0, message: matched ? "matched" : "not_matched", deleted: matched))
-    } else if mode == "prefix-check" {
-        let extracted = extractSidebarConversationTitle(btnDesc, fallbackTitle: btnTitle)
-        let matched = !prefix.isEmpty && extracted.hasPrefix(prefix)
-        emitAndExit(JSONResult(ok: true, code: 0, message: matched ? "matched" : "not_matched", deleted: matched, conv_title: extracted))
-    }
-    emitAndExit(JSONResult(ok: false, code: 2, error: "未知 self-test-delete-fixture mode: \(mode)", deleted: false))
 }
 
 if cmd == "self-test-wake-transition" {
@@ -3460,7 +3217,7 @@ if cmd == "prepare-pool-slot" {
     if !conn.ok {
         emitAndExit(JSONResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", target_dir: absDir, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
-    let initPrompt = "[MCP] 复用槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
+    let initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
     let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
     if !sent.ok {
         emitAndExit(JSONResult(ok: false, code: 14, error: sent.error ?? "初始化槽位发送失败", mount_dir: bestRoot, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
@@ -3560,6 +3317,7 @@ if cmd == "dispatch" {
     var prompt = ""
     var targetModel = ""
     var allowFolderMenu = false
+    var noExtraScan = false
     var skipPostWait = false
     var preferredConvIds: [String] = []
     var excludedConvIds: Set<String> = []
@@ -3585,6 +3343,9 @@ if cmd == "dispatch" {
             i += 2
         } else if args[i] == "--allow-folder-menu" {
             allowFolderMenu = true
+            i += 1
+        } else if args[i] == "--no-extra-scan" {
+            noExtraScan = true
             i += 1
         } else if args[i] == "--skip-post-wait" {
             skipPostWait = true
@@ -3657,7 +3418,8 @@ if cmd == "dispatch" {
         axApp,
         mountCanonical: resolvedMount,
         preferredConvIds: preferredConvIds,
-        excludedConvIds: excludedConvIds
+        excludedConvIds: excludedConvIds,
+        allowExtraScan: !noExtraScan
     )
     if reuse.ok, let cid = reuse.convId {
         selectedConvId = cid
@@ -3707,6 +3469,34 @@ if cmd == "dispatch" {
         }
         folderMode = conn.mode
         dispatchMode = "new_menu"
+        var newFinalModel = readCurrentModelName(axApp) ?? ""
+        var newModelChanged = false
+        if !targetModel.isEmpty {
+            let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+            newFinalModel = mRes.currentModel
+            newModelChanged = mRes.changed
+            if !mRes.ok {
+                emitAndExit(JSONResult(
+                    ok: false,
+                    code: 14,
+                    error: mRes.error ?? "切换模型失败",
+                    folder_mode: folderMode,
+                    mount_dir: conn.mountDir,
+                    target_dir: absDir,
+                    foreground_sec: 0.0,
+                    prev_app: snapshot.prevAppName,
+                    dispatch_mode: dispatchMode,
+                    desktop_restored: r.restored,
+                    gemini_prev_state: snapshot.geminiPrevState,
+                    restore_steps: r.steps,
+                    restore_sec: r.elapsedSec,
+                    model_tier: newFinalModel,
+                    model_readable: !newFinalModel.isEmpty,
+                    model_changed: false,
+                    available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+                ))
+            }
+        }
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
         if !sent.ok {
             emitAndExit(JSONResult(
@@ -3752,7 +3542,10 @@ if cmd == "dispatch" {
             desktop_restored: r.restored,
             gemini_prev_state: snapshot.geminiPrevState,
             restore_steps: r.steps,
-            restore_sec: r.elapsedSec
+            restore_sec: r.elapsedSec,
+            model_tier: newFinalModel,
+            model_readable: !newFinalModel.isEmpty,
+            model_changed: newModelChanged
         ))
     } else {
         // 仅当目标目录的已登记槽位真实忙碌时才标 pool_all_busy=true，避免因无关会话或坏槽位触发上层循环重扫
@@ -4002,7 +3795,7 @@ func allowToolConfirmation(_ window: AXUIElement) -> String? {
                 )
             }
             let cardDenies = cardButtons.filter { el in
-                isDenyConfirmationButton(
+                axBool(el, kAXEnabledAttribute) == true && isDenyConfirmationButton(
                     id: axString(el, kAXIdentifierAttribute),
                     title: axString(el, kAXTitleAttribute),
                     desc: axString(el, kAXDescriptionAttribute)
@@ -4772,7 +4565,7 @@ if cmd == "rename-conv" {
         ))
     }
     dismissStaleDialogs(axApp)
-    let search = findSidebarConversationWithScroll(axApp, convId: convId, requireVisibleFrame: true)
+    let search = findSidebarConversationWithScroll(axApp, convId: convId)
     func finishRename(_ res: JSONResult) -> Never {
         var out = res
         let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled)
@@ -4792,7 +4585,145 @@ if cmd == "rename-conv" {
         ))
     }
     let btnNow = foundItem.element
-    let openedMenu = openSidebarConversationContextMenu(axApp, btnNow: btnNow, convId: convId, itemMatcher: isRenameMenuItem)
+
+    func findRenameMenuItem(_ menu: AXUIElement) -> AXUIElement? {
+        var items: [AXUIElement] = []
+        axFindAll(menu, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
+        for it in items {
+            let t = axString(it, kAXTitleAttribute)
+            let d = axString(it, kAXDescriptionAttribute)
+            if isRenameMenuItem(title: t, desc: d) {
+                return it
+            }
+        }
+        return nil
+    }
+
+    func findOpenContextMenu() -> AXUIElement? {
+        // 实测(v1.153): Gemini 侧栏每个会话 AXCell 内自带与按钮同级的 AXMenu（id=sidebar.conversation.<cid>），
+        // 优先在 btnNow 同级/父节点内按 convId 精确匹配，避免误命中其他会话的隐藏 AXMenu。
+        if let parent = axParent(btnNow) {
+            for child in axChildren(parent) {
+                if axString(child, kAXRoleAttribute) == "AXMenu" {
+                    let mid = axString(child, "AXIdentifier")
+                    let hasRename = findRenameMenuItem(child) != nil
+                    let fw = Double(axFrame(child)?.size.width ?? 0)
+                    if isMatchingConversationContextMenu(
+                        menuId: mid,
+                        hasRenameItem: hasRename,
+                        frameWidth: fw,
+                        targetConvId: convId,
+                        inTargetCell: true
+                    ) {
+                        return child
+                    }
+                }
+            }
+        }
+        if let mw = getMainWindow(axApp) {
+            var menus: [AXUIElement] = []
+            axFindAll(mw, maxDepth: kRenameMenuScanDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+            for m in menus {
+                let mid = axString(m, "AXIdentifier")
+                let hasRename = findRenameMenuItem(m) != nil
+                let fw = Double(axFrame(m)?.size.width ?? 0)
+                if isMatchingConversationContextMenu(
+                    menuId: mid,
+                    hasRenameItem: hasRename,
+                    frameWidth: fw,
+                    targetConvId: convId,
+                    inTargetCell: false
+                ) {
+                    return m
+                }
+            }
+        }
+        for child in axChildren(axApp) {
+            if axString(child, kAXRoleAttribute) == "AXMenu" {
+                let mid = axString(child, "AXIdentifier")
+                let hasRename = findRenameMenuItem(child) != nil
+                let fw = Double(axFrame(child)?.size.width ?? 0)
+                if isMatchingConversationContextMenu(
+                    menuId: mid,
+                    hasRenameItem: hasRename,
+                    frameWidth: fw,
+                    targetConvId: convId,
+                    inTargetCell: false
+                ) {
+                    return child
+                }
+            }
+            var subMenus: [AXUIElement] = []
+            axFindAll(child, maxDepth: kRenameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &subMenus)
+            for m in subMenus {
+                let mid = axString(m, "AXIdentifier")
+                let hasRename = findRenameMenuItem(m) != nil
+                let fw = Double(axFrame(m)?.size.width ?? 0)
+                if isMatchingConversationContextMenu(
+                    menuId: mid,
+                    hasRenameItem: hasRename,
+                    frameWidth: fw,
+                    targetConvId: convId,
+                    inTargetCell: false
+                ) {
+                    return m
+                }
+            }
+        }
+        return nil
+    }
+
+    func findSidebarMoreButton(_ convBtn: AXUIElement) -> AXUIElement? {
+        var cur: AXUIElement? = convBtn
+        for _ in 0..<kRenameParentMaxHops {
+            guard let parent = cur.flatMap({ axParent($0) }) else { break }
+            let role = axString(parent, kAXRoleAttribute)
+            if role == "AXOutline" || role == "AXScrollArea" { break }
+            var candidates: [AXUIElement] = []
+            axFindAll(parent, maxDepth: kRenameParentMaxHops, pred: { el in
+                if CFEqual(el, convBtn) { return false }
+                let r = axString(el, kAXRoleAttribute)
+                if r == "AXMenuButton" { return true }
+                guard r == "AXButton" else { return false }
+                let id = axString(el, "AXIdentifier").lowercased()
+                let desc = axString(el, kAXDescriptionAttribute).lowercased()
+                let title = axString(el, kAXTitleAttribute).lowercased()
+                let help = axString(el, kAXHelpAttribute).lowercased()
+                let all = "\(id) \(desc) \(title) \(help)"
+                return all.contains("more") || all.contains("menu") || all.contains("options") ||
+                       all.contains("ellipsis") || all.contains("更多") || all.contains("选项") || all.contains("菜单")
+            }, out: &candidates)
+            if let first = candidates.first {
+                return first
+            }
+            cur = parent
+        }
+        return nil
+    }
+
+    var openedMenu: AXUIElement? = nil
+    if let moreBtn = findSidebarMoreButton(btnNow) {
+        _ = axPress(moreBtn)
+        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+            openedMenu = findOpenContextMenu()
+            return openedMenu != nil
+        }
+    }
+    if openedMenu == nil {
+        // 实测(v1.153): 对侧栏按钮调用 AXShowMenu 可能返回 -25204，但同级 AXMenu 仍可被定位与点击。
+        _ = AXUIElementPerformAction(btnNow, kAXShowMenuAction as CFString)
+        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+            openedMenu = findOpenContextMenu()
+            return openedMenu != nil
+        }
+    }
+    if openedMenu == nil, let parent = axParent(btnNow) {
+        _ = AXUIElementPerformAction(parent, kAXShowMenuAction as CFString)
+        _ = waitUntil(timeoutSec: kRenameMenuAppearTimeoutSec, intervalMs: kRenamePollIntervalMs) {
+            openedMenu = findOpenContextMenu()
+            return openedMenu != nil
+        }
+    }
 
     guard let menu = openedMenu else {
         finishRename(JSONResult(
@@ -4804,7 +4735,7 @@ if cmd == "rename-conv" {
             renamed: false
         ))
     }
-    guard let renameItem = findMenuItemInMenu(menu, matcher: isRenameMenuItem) else {
+    guard let renameItem = findRenameMenuItem(menu) else {
         _ = axCancel(menu)
         finishRename(JSONResult(
             ok: false,
@@ -4998,281 +4929,6 @@ if cmd == "read-model" {
         emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: name, model_readable: true))
     }
     emitAndExit(JSONResult(ok: true, code: 0, message: "AX 树未暴露模型/思考档位控件，读不到", model_readable: false))
-}
-
-if cmd == "list-convs" {
-    guard let app = getGeminiApp() else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法读取侧边栏会话列表", gemini_running: false))
-    }
-    let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏", gemini_running: true))
-    }
-    let scrollBefore = readSidebarScrollPos(mw)
-    var seenIds: Set<String> = []
-    var summaries: [SidebarConvSummary] = []
-
-    func collectCurrentScreen(_ win: AXUIElement) {
-        for item in listSidebarConversations(win) {
-            if seenIds.contains(item.id) { continue }
-            seenIds.insert(item.id)
-            let title = extractSidebarConversationTitle(item.desc, fallbackTitle: axString(item.element, kAXTitleAttribute))
-            summaries.append(SidebarConvSummary(
-                conv_id: item.id,
-                title: title,
-                sidebar_desc: item.desc,
-                busy: isSidebarItemBusy(item.desc),
-                needs_attention: isSidebarItemNeedsAttention(item.desc)
-            ))
-        }
-    }
-
-    collectCurrentScreen(mw)
-    var didScroll = false
-    if let origPos = scrollBefore {
-        var targets: [Double] = []
-        var pos = origPos + kSidebarScrollStep
-        while pos < 1.0 && targets.count < kSidebarMaxScrollSteps {
-            targets.append(pos)
-            pos += kSidebarScrollStep
-        }
-        if origPos < 1.0 && targets.count < kSidebarMaxScrollSteps { targets.append(1.0) }
-        if origPos > 0.0 && targets.count < kSidebarMaxScrollSteps {
-            var topPos = 0.0
-            while topPos < origPos && targets.count < kSidebarMaxScrollSteps {
-                targets.append(topPos)
-                topPos += kSidebarScrollStep
-            }
-        }
-        for target in targets {
-            guard let wNow = getMainWindow(axApp) else { break }
-            if !setSidebarScrollPos(wNow, value: target) { break }
-            didScroll = true
-            usleep(kSidebarScrollSettleUs)
-            if let wAfter = getMainWindow(axApp) {
-                collectCurrentScreen(wAfter)
-            }
-        }
-    }
-    let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: scrollBefore, didScroll: didScroll)
-    emitAndExit(JSONResult(
-        ok: true,
-        code: 0,
-        message: "已扫描侧边栏会话 \(summaries.count) 条",
-        gemini_running: true,
-        sidebar_scrolled: didScroll,
-        sidebar_scroll_before: scrollBefore,
-        sidebar_scroll_after: scrollAfter,
-        conversations: summaries
-    ))
-}
-
-if cmd == "delete-conv" {
-    var convId = ""
-    var requirePrefix = ""
-    var i = 1
-    while i < args.count {
-        if args[i] == "--conv-id", i + 1 < args.count {
-            convId = args[i + 1]
-            i += 2
-        } else if args[i] == "--require-prefix", i + 1 < args.count {
-            requirePrefix = args[i + 1]
-            i += 2
-        } else {
-            i += 1
-        }
-    }
-    if convId.isEmpty {
-        emitAndExit(JSONResult(ok: false, code: 2, error: "delete-conv 需要 --conv-id 参数", deleted: false))
-    }
-    guard let app = getGeminiApp() else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法删除会话", conv_id: convId, deleted: false))
-    }
-    let axApp = AXUIElementCreateApplication(app.processIdentifier)
-    guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
-        emitAndExit(JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法删除会话", conv_id: convId, deleted: false))
-    }
-    dismissStaleDialogs(axApp)
-    let search = findSidebarConversationWithScroll(axApp, convId: convId, requireVisibleFrame: true)
-    func finishDelete(_ res: JSONResult) -> Never {
-        var out = res
-        let scrollAfter = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled)
-        out.sidebar_scrolled = search.scrolled
-        out.sidebar_scroll_before = search.scrollBefore
-        out.sidebar_scroll_after = scrollAfter
-        emitAndExit(out)
-    }
-    guard let foundItem = search.item else {
-        finishDelete(JSONResult(
-            ok: false,
-            code: 13,
-            error: "侧边栏未找到会话 \(convId)，无法删除",
-            conv_id: convId,
-            conv_found: false,
-            deleted: false
-        ))
-    }
-    let btnNow = foundItem.element
-    let liveTitle = extractSidebarConversationTitle(foundItem.desc, fallbackTitle: axString(btnNow, kAXTitleAttribute))
-
-    if isSidebarItemBusyOrNeedsAttention(foundItem.desc) {
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "会话 \(convId) 正在运行或等待确认，拒绝删除",
-            conv_id: convId,
-            conv_found: true,
-            in_progress: isSidebarItemBusy(foundItem.desc),
-            needs_attention: isSidebarItemNeedsAttention(foundItem.desc),
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-    // 删前强制复核侧栏实时标题前缀，防止误删用户自己的普通对话。
-    if !requirePrefix.isEmpty && !liveTitle.hasPrefix(requirePrefix) {
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "安全拦截：会话标题不以「\(requirePrefix)」开头（实际：\(liveTitle)），拒绝删除",
-            conv_id: convId,
-            conv_found: true,
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-
-    let openedMenu = openSidebarConversationContextMenu(axApp, btnNow: btnNow, convId: convId, itemMatcher: isDeleteMenuItem)
-    guard let menu = openedMenu else {
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "未能打开侧边栏会话菜单，无法删除",
-            conv_id: convId,
-            conv_found: true,
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-    guard let deleteItem = findMenuItemInMenu(menu, matcher: isDeleteMenuItem) else {
-        _ = axCancel(menu)
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "侧边栏会话菜单未找到「删除/Delete」菜单项，已取消",
-            conv_id: convId,
-            conv_found: true,
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-    let pressDelErr = axPress(deleteItem)
-    if pressDelErr != .success {
-        _ = axCancel(menu)
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "点击删除菜单项失败（AXError \(pressDelErr.rawValue)）",
-            conv_id: convId,
-            conv_found: true,
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-
-    var confirmBtn: AXUIElement? = nil
-    _ = waitUntil(timeoutSec: 2.5, intervalMs: kRenamePollIntervalMs) {
-        guard let mw = getMainWindow(axApp) else { return false }
-        var containers: [AXUIElement] = []
-        axFindAll(mw, maxDepth: kRenameMenuItemDepth, pred: {
-            let r = axString($0, kAXRoleAttribute)
-            return r == "AXSheet" || r == "AXDialog" || r == "AXPopover"
-        }, out: &containers)
-        for win in (axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []) {
-            let r = axString(win, kAXRoleAttribute)
-            let sub = axString(win, kAXSubroleAttribute)
-            if r == "AXSheet" || r == "AXDialog" || sub == "AXDialog" || sub == "AXSystemDialog" {
-                containers.append(win)
-            }
-        }
-        for c in containers {
-            if let btn = axFind(c, maxDepth: kRenameMenuItemDepth, pred: { el in
-                guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-                return isDeleteConfirmButton(
-                    id: axString(el, "AXIdentifier"),
-                    title: axString(el, kAXTitleAttribute),
-                    desc: axString(el, kAXDescriptionAttribute),
-                    enabled: axBool(el, kAXEnabledAttribute)
-                )
-            }) {
-                confirmBtn = btn
-                return true
-            }
-        }
-        return false
-    }
-
-    guard let delConfirm = confirmBtn else {
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "点击删除后未找到确认删除弹窗按钮",
-            conv_id: convId,
-            conv_found: true,
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-    let confirmErr = axPress(delConfirm)
-    if confirmErr != .success {
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "点击确认删除按钮失败（AXError \(confirmErr.rawValue)）",
-            conv_id: convId,
-            conv_found: true,
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-
-    let disappeared = waitUntil(timeoutSec: 3.0, intervalMs: kRenamePollIntervalMs) {
-        guard let mw = getMainWindow(axApp) else { return false }
-        let stillSheet = axFind(mw, maxDepth: kRenameMenuItemDepth, pred: {
-            let r = axString($0, kAXRoleAttribute)
-            return r == "AXSheet" || r == "AXDialog"
-        }) != nil
-        if stillSheet { return false }
-        return findSidebarConversationById(mw, convId: convId) == nil
-    }
-    if !disappeared {
-        finishDelete(JSONResult(
-            ok: false,
-            code: 14,
-            error: "已点击确认删除，但等待会话从侧边栏移除超时",
-            conv_id: convId,
-            conv_found: true,
-            sidebar_desc: foundItem.desc,
-            deleted: false,
-            conv_title: liveTitle
-        ))
-    }
-
-    finishDelete(JSONResult(
-        ok: true,
-        code: 0,
-        message: "已删除会话 \(liveTitle)",
-        conv_id: convId,
-        conv_found: true,
-        deleted: true,
-        conv_title: liveTitle
-    ))
 }
 
 emitAndExit(JSONResult(ok: false, code: 2, error: "未知子命令：\(cmd)"))
