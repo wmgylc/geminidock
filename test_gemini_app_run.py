@@ -130,12 +130,16 @@ if cmd == "dispatch":
     fail_calls = set(json.loads(fail_calls_raw)) if fail_calls_raw else set()
     if dispatch_cnt in fail_calls:
         fcode = int(os.environ.get("FAKE_DISPATCH_FAIL_CODE", "14"))
-        print(json.dumps({
+        fail_payload = {
             "ok": False,
             "code": fcode,
             "error": f"模拟派发发送失败(call={dispatch_cnt}, code={fcode})" + ("（MAYBE_SENT）" if os.environ.get("FAKE_DISPATCH_FAIL_MAYBE_SENT") == "1" else ""),
             "dispatch_mode": "new_menu" if (not preferred_convs and allow_folder_menu) else "reuse",
-        }, ensure_ascii=False))
+        }
+        extra_fail_raw = os.environ.get("FAKE_DISPATCH_FAIL_EXTRA_JSON", "").strip()
+        if extra_fail_raw:
+            fail_payload.update(json.loads(extra_fail_raw))
+        print(json.dumps(fail_payload, ensure_ascii=False))
         sys.exit(fcode)
 
     busy_once_flag = log_file.with_suffix(".busy_once")
@@ -252,6 +256,12 @@ if cmd == "dispatch":
 
 if cmd == "prepare-pool-slot":
     target = canon(arg_val("--dir"))
+    prep_fail_raw = os.environ.get("FAKE_PREPARE_POOL_FAIL_JSON", "").strip()
+    if prep_fail_raw:
+        payload = json.loads(prep_fail_raw)
+        fcode = int(payload.get("code", 11))
+        print(json.dumps(payload, ensure_ascii=False))
+        sys.exit(fcode)
     cnt_f = log_file.with_suffix(".prep_count")
     cnt = int(cnt_f.read_text(encoding="utf-8").strip()) if cnt_f.exists() else 0
     cnt += 1
@@ -337,7 +347,7 @@ if cmd == "conv-status":
                         (sub / "result.md").write_text(prev + f"step-{cnt}\n", encoding="utf-8")
                     else:
                         (sub / "upload-progress.txt").write_text("fixture", encoding="utf-8")
-    print(json.dumps({
+    conv_status_payload = {
         "ok": True,
         "code": 0,
         "gemini_running": True,
@@ -352,7 +362,11 @@ if cmd == "conv-status":
         "sidebar_scrolled": scrolled,
         "sidebar_scroll_before": scroll_before,
         "sidebar_scroll_after": scroll_after,
-    }, ensure_ascii=False))
+    }
+    conv_status_extra_raw = os.environ.get("FAKE_CONV_STATUS_EXTRA_JSON", "")
+    if conv_status_extra_raw:
+        conv_status_payload.update(json.loads(conv_status_extra_raw))
+    print(json.dumps(conv_status_payload, ensure_ascii=False))
     sys.exit(0)
 
 if cmd == "continue-conv":
@@ -384,6 +398,16 @@ if cmd == "continue-conv":
             "sidebar_scroll_after": scroll_after,
             "t": time.time(),
         }, ensure_ascii=False) + "\n")
+    continue_fail_raw = os.environ.get("FAKE_CONTINUE_FAIL_JSON", "")
+    if continue_fail_raw:
+        fail_payload = json.loads(continue_fail_raw)
+        fail_payload.setdefault("ok", False)
+        fail_code = int(fail_payload.get("code", 11))
+        fail_payload["code"] = fail_code
+        fail_payload.setdefault("conv_id", cid)
+        fail_payload.setdefault("continued", False)
+        print(json.dumps(fail_payload, ensure_ascii=False))
+        sys.exit(fail_code)
     if os.environ.get("FAKE_CONTINUE_FAIL_CODE0") == "1":
         print(json.dumps({
             "ok": True,
@@ -539,33 +563,6 @@ if cmd == "read-model":
         "model_tier": tier,
         "message": "readable" if readable else "Gemini.app 当前 AX 树未暴露模型/思考档位控件，读不到",
     }, ensure_ascii=False))
-    sys.exit(0)
-
-if cmd == "list-convs":
-    if os.environ.get("FAKE_GEMINI_NOT_RUNNING") == "1":
-        print(json.dumps({"ok": False, "code": 11, "error": "Gemini.app 未运行", "gemini_running": False}, ensure_ascii=False))
-        sys.exit(11)
-    convs = json.loads(os.environ.get("FAKE_SIDEBAR_CONVS", "[]"))
-    with log_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"cmd": "list-convs", "count": len(convs)}, ensure_ascii=False) + "\n")
-    print(json.dumps({"ok": True, "code": 0, "gemini_running": True, "conversations": convs}, ensure_ascii=False))
-    sys.exit(0)
-
-if cmd == "delete-conv":
-    cid = arg_val("--conv-id")
-    req_prefix = arg_val("--require-prefix")
-    convs = json.loads(os.environ.get("FAKE_SIDEBAR_CONVS", "[]"))
-    match = next((c for c in convs if c.get("conv_id") == cid), None)
-    with log_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"cmd": "delete-conv", "conv_id": cid, "require_prefix": req_prefix}, ensure_ascii=False) + "\n")
-    if not match:
-        print(json.dumps({"ok": False, "code": 13, "conv_id": cid, "conv_found": False, "deleted": False, "error": "not found"}, ensure_ascii=False))
-        sys.exit(13)
-    title = str(match.get("title") or "")
-    if req_prefix and not title.startswith(req_prefix):
-        print(json.dumps({"ok": False, "code": 14, "conv_id": cid, "conv_found": True, "deleted": False, "conv_title": title, "error": "prefix mismatch"}, ensure_ascii=False))
-        sys.exit(14)
-    print(json.dumps({"ok": True, "code": 0, "conv_id": cid, "conv_found": True, "deleted": True, "conv_title": title}, ensure_ascii=False))
     sys.exit(0)
 
 print(json.dumps({"ok": False, "code": 2, "error": f"unknown cmd {cmd}"}))
@@ -947,7 +944,18 @@ function run(argv) {
 
     def test_dispatch_lock_serializes_concurrent_dispatches(self):
         """多进程并发派发时 dispatch.lock 严格串行化 UI 派发阶段（时间区间不交叠）。"""
-        env = self._base_env(connected=[self.parent_a], extra={"FAKE_DISPATCH_DELAY": "0.35"})
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        mount = str(self.parent_a.resolve())
+        (self.state_dir / "conv_pool.json").write_text(json.dumps({
+            "conversations": {
+                f"sidebar.conversation.c_lock{i}": {
+                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
+                    "turns": 0, "last_used_ts": 100.0 + i, "last_done": True, "last_outcome": "done",
+                }
+                for i in range(1, 4)
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_DISPATCH_DELAY": "0.35", "GEMINI_APP_RUN_RESERVE_SEC": "0"})
         procs = [
             subprocess.Popen(
                 [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
@@ -964,7 +972,7 @@ function run(argv) {
                 if pr.poll() is None:
                     pr.kill()
 
-        logs = sorted(self._read_logs(), key=lambda r: r["t0"])
+        logs = sorted([r for r in self._read_logs() if r.get("cmd") == "dispatch"], key=lambda r: r["t0"])
         self.assertEqual(len(logs), 3)
         for i in range(1, len(logs)):
             self.assertGreaterEqual(
@@ -1385,6 +1393,20 @@ function run(argv) {
         self.assertIn("restoreDesktopAfterFolderMenu", code_only, "ax_helper.swift 需在文件夹菜单建槽后恢复桌面")
         self.assertIn("findSplitGroupPanes", code_only, "ax_helper.swift 需过滤 AXSplitter 定位侧栏与内容容器")
         self.assertIn('"AXSplitter"', code_only, "ax_helper.swift 需显式过滤 AXSplitter")
+        self.assertIn("checkAccessibilityTrustedForGemini", code_only, "ax_helper.swift 需支持 macOS 27.3 按应用授权检测")
+        self.assertIn('"kAXTrustedCheckOptionTargetBundleIdentifier"', code_only, "ax_helper.swift 需用 dlsym 动态查找 27.3 权限键")
+        self.assertIsNone(
+            re.search(r'(?<!")kAXTrustedCheckOptionTargetBundleIdentifier(?!")', code_only),
+            "禁止直接硬引用 kAXTrustedCheckOptionTargetBundleIdentifier，以免低版本 macOS SDK 编译失败",
+        )
+        self.assertIn("findRenameSheetOrDialog", code_only, "ax_helper.swift 需支持重命名弹窗查找")
+        self.assertIn("dismissRenameDialogIfPresent", code_only, "ax_helper.swift 需在重命名失败时关闭残留弹窗")
+        self.assertIn("func findStopButton(", code_only, "ax_helper.swift 需提供内容区限定版 findStopButton")
+        self.assertIn("func findSendButton(", code_only, "ax_helper.swift 需提供内容区限定版 findSendButton")
+        self.assertIn("func isPasswordRequired(", code_only, "ax_helper.swift 需区分真密码锁屏与免密宽限期")
+        self.assertIn("func wakeDisplayAndDismissGraceLockIfSafe(", code_only, "ax_helper.swift 需提供免密宽限期安全唤醒")
+        self.assertIn("func readScreenLockSleepSnapshot(", code_only, "ax_helper.swift 需通过原子快照消除锁屏状态双次读取撕裂")
+        self.assertIn("func runSafeWakeLoop", code_only, "ax_helper.swift 需提供带过渡期防抖与真锁屏零延迟中止的唤醒状态机")
 
         # 校验顶层常量旁带 依据: / 实测: / 未验证: 标注
         const_lines = [
@@ -1823,7 +1845,7 @@ function run(argv) {
             "conversations": {
                 "sidebar.conversation.c_unfinished": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 0, "last_used_ts": 100.0, "last_done": False, "last_outcome": "timeout",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": False, "last_outcome": "mount_mismatch",
                 },
                 "sidebar.conversation.c_attn": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
@@ -1899,7 +1921,7 @@ function run(argv) {
             },
         )
         proc = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--allow-folder-menu", "--timeout", "5", "--poll", "0.2"],
             env=env,
             capture_output=True,
             text=True,
@@ -1953,7 +1975,7 @@ function run(argv) {
         )
         t0 = time.time()
         proc = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--allow-folder-menu", "--timeout", "5", "--poll", "0.2"],
             env=env,
             capture_output=True,
             text=True,
@@ -1994,7 +2016,7 @@ function run(argv) {
         )
         t0 = time.time()
         proc = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--allow-folder-menu", "--timeout", "5", "--poll", "0.2"],
             env=env,
             capture_output=True,
             text=True,
@@ -2450,17 +2472,13 @@ function run(argv) {
             env=env1, capture_output=True, text=True,
         )
         self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        # 固定槽位策略：普通复用派发（dispatch_mode=reuse）不自动改名，保留原槽位标题
         rename_logs = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
-        self.assertEqual(len(rename_logs), 1, rename_logs)
-        self.assertEqual(rename_logs[0]["conv_id"], cid)
-        self.assertEqual(rename_logs[0]["title"], title1)
-        self.assertLessEqual(len(rename_logs[0]["title"]), 28)
+        self.assertEqual(len(rename_logs), 0, rename_logs)
         st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
-        self.assertTrue(st.get("rename_ok"), st)
-        self.assertEqual(st.get("conv_title"), title1)
         self.assertEqual(st.get("app_tag"), "a1b2")
 
-        # 复用同一对话派第二件时同样改成新名字
+        # 复用同一对话派第二件时同样不改名
         title2 = "AI-Harness·第二件复用·#c3d4"
         p2 = subprocess.run(
             [
@@ -2472,25 +2490,23 @@ function run(argv) {
         )
         self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
         rename_logs2 = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
-        self.assertEqual(len(rename_logs2), 2, rename_logs2)
-        self.assertEqual(rename_logs2[1]["conv_id"], cid)
-        self.assertEqual(rename_logs2[1]["title"], title2)
+        self.assertEqual(len(rename_logs2), 0, rename_logs2)
         pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
-        self.assertEqual(pool["conversations"][cid]["conv_title"], title2)
         self.assertEqual(pool["conversations"][cid]["app_tag"], "c3d4")
 
     def test_rename_conv_failure_warns_without_failing_task(self):
-        """rename-conv 失败时只记警告与 rename_error，不影响派活与结果产出。"""
+        """显式建槽(allow-folder-menu)后 rename-conv 失败时只记警告与 rename_error，不影响派活与结果产出。"""
         cid = "sidebar.conversation.c_ren_fail"
         title = "AI-Harness·改名失败·#e5f6"
         env = self._base_env(
             connected=[self.parent_a],
-            extra={"FAKE_CONV_ID": cid, "FAKE_RENAME_FAIL": "1"},
+            extra={"FAKE_CONV_ID": cid, "FAKE_RENAME_FAIL": "1", "FAKE_SIMULATE_NEW_MENU": "1"},
         )
         p = subprocess.run(
             [
                 str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
                 "--line", "AI-Harness", "--app-tag", "e5f6", "--conv-title", title,
+                "--allow-folder-menu",
                 "--timeout", "1", "--poll", "0.2",
             ],
             env=env, capture_output=True, text=True,
@@ -3289,26 +3305,6 @@ function run(argv) {
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout).get("tool_allowed"), "matched", btn_id)
 
-    def test_ax_helper_allow_command_card_headings(self):
-        """ax_helper 支持新版「运行命令 / Run command」与旧版「要运行 “xxx” 吗？」确认卡标题。"""
-        helper_bin = CLI_BIN.parent / "gemini-ax-helper"
-        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
-        for heading, expected in (
-            ("运行命令", "运行命令"),
-            ("Run command", "Run command"),
-            ("要运行 “bash” 吗？", "bash"),
-            ('Do you want to run "pytest"?', "pytest"),
-        ):
-            p = subprocess.run([str(helper_bin), "self-test-allow-button", "--heading", heading],
-                               capture_output=True, text=True, timeout=5)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(json.loads(p.stdout).get("tool_allowed"), expected, heading)
-        for bad in ("普通提示", "Delete this chat?", "允许远程桌面"):
-            p = subprocess.run([str(helper_bin), "self-test-allow-button", "--heading", bad],
-                               capture_output=True, text=True, timeout=5)
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIsNone(json.loads(p.stdout).get("tool_allowed"), bad)
-
     def test_ax_helper_rename_context_menu_real_fixture(self):
         """基于真机 AXCell/AXMenu 夹具：同格内同 conv_id 菜单（即使 frame=0）可命中，且拒绝误命中其他会话的隐藏菜单。"""
         helper_bin = CLI_BIN.parent / "gemini-ax-helper"
@@ -3602,140 +3598,6 @@ function run(argv) {
         self.assertFalse(st.get("model_readable"), st)
         self.assertEqual(st.get("model_tier"), "", st)
 
-    def test_mcp_dispatch_prefixes_title_and_tracks_registry(self):
-        """MCP dispatch 自动为对话标题加上 [MCP] 前缀，并持久化记录活跃时间到 mcp_conversations.json。"""
-        mcp_srv = WORK_DIR / "mcp_server.py"
-        env = self._base_env(
-            connected=[self.parent_a],
-            extra={
-                "GEMINI_APP_RUN_BIN": str(CLI_BIN),
-                "GEMINI_APP_MCP_AUTO_CLEANUP": "0",
-                "FAKE_CONV_ID": "sidebar.conversation.c_mcp001",
-            },
-        )
-        reqs = [
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}},
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "dispatch", "arguments": {"dir": str(self.child_a), "brief_text": "# 修复登录鉴权超时\n请修复测试\n", "timeout": 1}}},
-        ]
-        p = subprocess.run(
-            [sys.executable, str(mcp_srv)],
-            input="\n".join(json.dumps(r) for r in reqs) + "\n",
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-        resps = [json.loads(ln) for ln in p.stdout.strip().splitlines() if ln.strip()]
-        self.assertEqual(len(resps), 2, resps)
-        self.assertFalse(resps[1]["result"].get("isError"), resps[1])
-
-        rename_logs = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
-        self.assertEqual(len(rename_logs), 1, rename_logs)
-        self.assertTrue(rename_logs[0]["title"].startswith("[MCP]"), rename_logs[0])
-        self.assertIn("修复登录鉴权超时", rename_logs[0]["title"])
-
-        reg = json.loads((self.state_dir / "mcp_conversations.json").read_text(encoding="utf-8"))
-        entry = reg["conversations"].get("sidebar.conversation.c_mcp001")
-        self.assertIsNotNone(entry, reg)
-        self.assertTrue(entry["conv_title"].startswith("[MCP]"), entry)
-        self.assertGreater(entry["last_active_ts"], 0)
-
-    def test_cleanup_mcp_deletes_only_stale_mcp_conversations_with_prefix_double_check(self):
-        """cleanup-mcp 只删超过保留期且标题严格以 [MCP] 开头的空闲对话，绝不删普通对话、活跃对话或刚发现的未建档对话。"""
-        now = time.time()
-        stale_ts = now - 90000.0
-        fresh_ts = now - 600.0
-
-        (self.state_dir).mkdir(parents=True, exist_ok=True)
-        (self.state_dir / "conv_pool.json").write_text(json.dumps({
-            "conversations": {
-                "sidebar.conversation.c_stale_mcp": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "last_used_ts": stale_ts, "conv_title": "[MCP] 旧任务"},
-                "sidebar.conversation.c_fresh_mcp": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "last_used_ts": fresh_ts, "conv_title": "[MCP] 新任务"},
-                "sidebar.conversation.c_normal_old": {"mount_dir": str(self.parent_a), "status": "idle", "busy_pid": 0, "last_used_ts": stale_ts, "conv_title": "普通手动对话"},
-            }
-        }), encoding="utf-8")
-        (self.state_dir / "mcp_conversations.json").write_text(json.dumps({
-            "conversations": {
-                "sidebar.conversation.c_stale_mcp": {"conv_id": "sidebar.conversation.c_stale_mcp", "conv_title": "[MCP] 旧任务", "last_active_ts": stale_ts},
-                "sidebar.conversation.c_fresh_mcp": {"conv_id": "sidebar.conversation.c_fresh_mcp", "conv_title": "[MCP] 新任务", "last_active_ts": fresh_ts},
-                "sidebar.conversation.c_busy_mcp": {"conv_id": "sidebar.conversation.c_busy_mcp", "conv_title": "[MCP] 运行中", "last_active_ts": stale_ts},
-                # 即使历史登记表曾记录过，但用户在侧栏手动改名去掉了 [MCP]，也必须保留不能删
-                "sidebar.conversation.c_normal_old": {"conv_id": "sidebar.conversation.c_normal_old", "conv_title": "[MCP] 曾用名", "last_active_ts": stale_ts},
-            }
-        }), encoding="utf-8")
-
-        sidebar_convs = [
-            {"conv_id": "sidebar.conversation.c_stale_mcp", "title": "[MCP] 旧任务", "sidebar_desc": "[MCP] 旧任务", "busy": False, "needs_attention": False},
-            {"conv_id": "sidebar.conversation.c_fresh_mcp", "title": "[MCP] 新任务", "sidebar_desc": "[MCP] 新任务", "busy": False, "needs_attention": False},
-            {"conv_id": "sidebar.conversation.c_busy_mcp", "title": "[MCP] 运行中", "sidebar_desc": "“[MCP] 运行中”，进行中", "busy": True, "needs_attention": False},
-            {"conv_id": "sidebar.conversation.c_normal_old", "title": "普通手动对话", "sidebar_desc": "普通手动对话", "busy": False, "needs_attention": False},
-            {"conv_id": "sidebar.conversation.c_untracked_mcp", "title": "[MCP] 未建档", "sidebar_desc": "[MCP] 未建档", "busy": False, "needs_attention": False},
-        ]
-
-        env = self._base_env(
-            connected=[self.parent_a],
-            extra={"FAKE_SIDEBAR_CONVS": json.dumps(sidebar_convs, ensure_ascii=False)},
-        )
-        p = subprocess.run(
-            [str(CLI_BIN), "cleanup-mcp", "--max-idle-hours", "24", "--json"],
-            env=env, capture_output=True, text=True, timeout=15,
-        )
-        self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-        out = json.loads(p.stdout)
-        self.assertTrue(out["ok"], out)
-        self.assertEqual([d["conv_id"] for d in out["deleted"]], ["sidebar.conversation.c_stale_mcp"], out)
-
-        del_logs = [r for r in self._read_logs() if r["cmd"] == "delete-conv"]
-        self.assertEqual(len(del_logs), 1, del_logs)
-        self.assertEqual(del_logs[0]["conv_id"], "sidebar.conversation.c_stale_mcp")
-        self.assertEqual(del_logs[0]["require_prefix"], "[MCP]")
-
-        pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
-        self.assertNotIn("sidebar.conversation.c_stale_mcp", pool_after["conversations"])
-        self.assertIn("sidebar.conversation.c_fresh_mcp", pool_after["conversations"])
-        self.assertIn("sidebar.conversation.c_normal_old", pool_after["conversations"])
-
-        reg_after = json.loads((self.state_dir / "mcp_conversations.json").read_text(encoding="utf-8"))
-        self.assertNotIn("sidebar.conversation.c_stale_mcp", reg_after["conversations"])
-        self.assertIn("sidebar.conversation.c_untracked_mcp", reg_after["conversations"])
-        self.assertGreater(reg_after["conversations"]["sidebar.conversation.c_busy_mcp"]["last_active_ts"], stale_ts)
-
-    def test_ax_helper_delete_fixture_prefix_menu_and_confirm(self):
-        """验证真实 Swift ax_helper 的删除菜单、确认弹窗按钮和 [MCP] 前缀校验规则。"""
-        if not HELPER_BIN.exists():
-            self.skipTest("gemini-ax-helper binary not compiled")
-        cases = [
-            (["--mode", "menu-item", "--title", "删除"], True),
-            (["--mode", "menu-item", "--title", "Delete"], True),
-            (["--mode", "menu-item", "--title", "Delete all"], False),
-            (["--mode", "confirm", "--title", "删除", "--enabled", "1"], True),
-            (["--mode", "confirm", "--id", "tab_stop_Delete", "--enabled", "1"], True),
-            (["--mode", "confirm", "--title", "取消", "--enabled", "1"], False),
-            (["--mode", "prefix-check", "--desc", "[MCP] 登录修复", "--prefix", "[MCP]"], True),
-            (["--mode", "prefix-check", "--desc", "“[MCP] 登录修复”，进行中", "--prefix", "[MCP]"], True),
-            (["--mode", "prefix-check", "--desc", "“[MCP] 登录修复”，准备就绪", "--prefix", "[MCP]"], True),
-            (["--mode", "prefix-check", "--desc", '"[MCP] login fix", ready', "--prefix", "[MCP]"], True),
-            (["--mode", "prefix-check", "--desc", "普通对话 [MCP]", "--prefix", "[MCP]"], False),
-        ]
-        for flags, expect in cases:
-            p = subprocess.run([str(HELPER_BIN), "self-test-delete-fixture", *flags], capture_output=True, text=True, timeout=5)
-            self.assertEqual(p.returncode, 0, (flags, p.stdout, p.stderr))
-            data = json.loads(p.stdout)
-            self.assertEqual(data.get("deleted"), expect, (flags, data))
-
-    def test_prompts_include_sync_guard_and_continue_recovery_note(self):
-        """验证开场词、追问词和续跑词均包含禁止异步子 Agent 回调及续跑恢复落盘约束。"""
-        mod = self._load_cli_module(self.state_dir)
-        for mount in (str(self.child_a), str(self.parent_a)):
-            p1 = mod.build_prompt(self.child_a, mount, "20261214-000001")
-            p2 = mod.build_followup_prompt(self.child_a, mount, "20261214-000002")
-            p3 = mod.build_continue_prompt(self.child_a, mount, "20261214-000001")
-            self.assertIn("严禁启动异步后台子 Agent", p1)
-            self.assertIn("严禁启动异步后台子 Agent", p2)
-            self.assertIn("严禁启动异步后台子 Agent", p3)
-            self.assertIn("恢复的写入工具", p3)
-
     def test_precheck_skips_ghost_conv_not_found_when_gemini_running(self):
         """候选复用会话在 Gemini 运行中但侧边栏已不存在(conv_found=False)时，预检应跳过并排除该幽灵槽位。"""
         mount = os.path.realpath(str(self.parent_a))
@@ -3958,44 +3820,706 @@ function run(argv) {
                 rc2 = mod.cmd_check(None)
             self.assertEqual(rc2, 0)
             self.assertIn("显示器息屏", buf2.getvalue())
+
+            mod.run_helper_json = lambda _args: (0, {
+                "ok": True,
+                "message": "免密宽限期提示",
+                "gemini_running": True,
+                "connected_folders": [],
+                "screen_locked": True,
+                "display_asleep": False,
+                "password_required": False,
+                "grace_remaining_sec": 120,
+            })
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = mod.cmd_check(None)
+            self.assertEqual(rc3, 0)
+            self.assertIn("免密屏保/熄屏宽限期", buf3.getvalue())
+            self.assertIn("120s", buf3.getvalue())
         finally:
             mod.run_helper_json = orig
 
-    def test_prepare_pool_renames_slot_with_mcp_prefix_and_registers_it(self):
-        """prepare-pool 建槽后应立刻重命名为 [MCP] 空闲槽位并写入 conv_pool 与 mcp_conversations。"""
-        env = self._base_env(connected=[self.parent_a])
+    def test_setup_agent_handles_empty_and_invalid_mcp_json(self):
+        """setup-agent.sh 遇到空的 Antigravity/Cursor MCP 配置文件应视为空对象，遇损坏 JSON 应保留备份并明确报错。"""
+        setup_script = WORK_DIR / "scripts" / "setup-agent.sh"
+        with tempfile.TemporaryDirectory(prefix="gapp-setup-json-") as td:
+            fake_home = Path(td)
+            agy_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+            cur_cfg = fake_home / ".cursor" / "mcp.json"
+            agy_cfg.parent.mkdir(parents=True, exist_ok=True)
+            cur_cfg.parent.mkdir(parents=True, exist_ok=True)
+            agy_cfg.write_text("", encoding="utf-8")
+            cur_cfg.write_text("   \n", encoding="utf-8")
+            env = os.environ.copy()
+            env["HOME"] = str(fake_home)
+
+            p_agy = subprocess.run(
+                ["bash", str(setup_script), "--agent", "antigravity"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(p_agy.returncode, 0, (p_agy.stdout, p_agy.stderr))
+            d_agy = json.loads(agy_cfg.read_text(encoding="utf-8"))
+            self.assertIn("gemini-app", d_agy.get("mcpServers", {}))
+
+            p_cur = subprocess.run(
+                ["bash", str(setup_script), "--agent", "cursor"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(p_cur.returncode, 0, (p_cur.stdout, p_cur.stderr))
+            d_cur = json.loads(cur_cfg.read_text(encoding="utf-8"))
+            self.assertIn("gemini-app", d_cur.get("mcpServers", {}))
+
+            # 损坏的非空 JSON 应失败并保留 .json.bak
+            agy_cfg.write_text("{broken json", encoding="utf-8")
+            p_bad = subprocess.run(
+                ["bash", str(setup_script), "--agent", "antigravity"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(p_bad.returncode, 0, (p_bad.stdout, p_bad.stderr))
+            self.assertIn("原文件已备份", p_bad.stderr + p_bad.stdout)
+            self.assertTrue(agy_cfg.with_suffix(".json.bak").is_file())
+
+    def test_install_sh_inplace_dry_run_skips_self_copy(self):
+        """在安装目录原地运行 install.sh 时应识别同目录并跳过覆盖/删除子目录。"""
+        install_sh = WORK_DIR / "install.sh"
         p = subprocess.run(
-            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--count", "1"],
-            env=env, capture_output=True, text=True,
+            ["bash", str(install_sh), "--prefix", str(WORK_DIR), "--dry-run"],
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-        rename_logs = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
-        self.assertEqual(len(rename_logs), 1, rename_logs)
-        expected_prefix = "[MCP] 空闲槽位·"
-        self.assertTrue(rename_logs[0]["title"].startswith(expected_prefix), rename_logs[0])
-        self.assertLessEqual(len(rename_logs[0]["title"]), 28)
+        self.assertIn("原地运行", p.stdout)
 
-        pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
-        entry = pool["conversations"]["sidebar.conversation.c_pool001"]
-        self.assertEqual(entry.get("conv_title"), rename_logs[0]["title"])
-
-        reg = json.loads((self.state_dir / "mcp_conversations.json").read_text(encoding="utf-8"))
-        self.assertIn("sidebar.conversation.c_pool001", reg["conversations"])
-        self.assertEqual(reg["conversations"]["sidebar.conversation.c_pool001"]["conv_title"], rename_logs[0]["title"])
-
-    def test_native_helper_scroll_targets_prioritize_top_when_scrolled_down(self):
-        """原生 helper 在侧栏已向下滚动时应优先回到顶部 0.000 扫描，避免顶部新会话被历史列表拖超时。"""
+    def test_native_helper_wake_transition_race_and_fail_safe(self):
+        """原生 helper 唤醒状态机：入口严格 fail-safe、解盾过渡期瞬态 nil 防抖不误早退、明确真锁屏零延迟中止、持续 nil 超时 fail-safe 中止且保留权威诊断。"""
         self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
-        r = subprocess.run(
-            [str(HELPER_BIN), "self-test-rename-fixture", "--mode", "scroll-targets", "--scroll-pos", "0.056"],
-            capture_output=True, text=True, timeout=5,
+
+        def run_wake(frames, extra_args=None):
+            cmd = [str(HELPER_BIN), "self-test-wake-transition", "--frames-json", json.dumps(frames)]
+            if extra_args:
+                cmd.extend(extra_args)
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            data = json.loads(p.stdout.strip())
+            return p.returncode, data
+
+        t0 = 1_700_000_000.0
+        grace_ok_lt = t0 + 3600.0
+
+        # 1) 入口真密码锁屏（keybag=1）-> 立即 fail-safe 拦截，零唤醒动作
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": True, "keybag_lock_state": 1, "screen_locked_time": t0 - 1.0, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+        ])
+        self.assertEqual(rc, 11)
+        self.assertEqual(d.get("window_unavailable_reason"), "password_locked")
+        self.assertIs(d.get("password_required"), True)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 0)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0)
+
+        # 2) 入口瞬态 nil（lock_ui_showing=None / screen_locked_time=None）-> 入口仍严格 fail-safe 零唤醒
+        for bad_entry in (
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": None, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+        ):
+            rc, d = run_wake([bad_entry])
+            self.assertEqual(rc, 11, d)
+            self.assertEqual(d.get("window_unavailable_reason"), "password_locked", d)
+            self.assertIs(d.get("password_required"), True, d)
+            self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 0, d)
+            self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0, d)
+
+        # 3) 免密息屏宽限期唤醒过渡期：CGSSessionScreenLockedTime 先变 nil 持续 2 帧，随后 CGSSessionScreenIsLocked 变 false 且拿到主窗口 -> 不误早退且瞬态帧不调 stop_saver
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.70},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.85},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 1.00},
+        ])
+        self.assertEqual(rc, 0, d)
+        self.assertIs(d.get("ok"), True)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0)
+
+        # 4) 免密屏保唤醒过渡期：isScreenLockUIShowing 单帧返回 nil 后解盾 -> 成功拿窗
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.30},
+        ])
+        self.assertEqual(rc, 0, d)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 1)
+
+        # 5) 唤醒中途出现明确真密码锁屏（lock_ui_showing=True 或 keybag=1）-> 零防抖当帧立即中止，且不消费后续已解盾帧
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": True, "keybag_lock_state": 1, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.30},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_password_locked", d)
+        self.assertIs(d.get("password_required"), True)
+        self.assertEqual(d.get("keybag_lock_state"), 1)
+        self.assertIn("安全唤醒中途检测到真密码锁屏", d.get("error", ""))
+        self.assertEqual(d["step_timings_ms"]["poll_steps"], 0)
+
+        # 6) 唤醒中途持续瞬态 nil 超过防抖上限（>=1.2s）-> 严格 fail-safe 中止，保留失败快照诊断
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 1.40},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_indeterminate", d)
+        self.assertIs(d.get("screen_locked"), True)
+        self.assertIs(d.get("password_required"), True)
+        self.assertIn("fail-safe 中止唤醒", d.get("error", ""))
+
+        # 7) 唤醒超时仍显示器休眠 -> 明确归因 wake_timeout_display_asleep
+        rc, d = run_wake([
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 6.5},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_display_asleep", d)
+        self.assertIs(d.get("display_asleep"), True)
+        self.assertIn("休眠/息屏状态", d.get("error", ""))
+
+        # 8) 唤醒后屏幕已解盾亮起但仍无主窗口 -> 明确归因 wake_timeout_no_window
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 6.5},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_no_window", d)
+        self.assertIs(d.get("screen_locked"), False)
+        self.assertIs(d.get("display_asleep"), False)
+        self.assertIn("WindowServer 尚未暴露 Gemini 主窗口", d.get("error", ""))
+
+        # 9) 唤醒中途宽限期进入 <=5s 临界到期 -> 零防抖立即中止 wake_aborted_password_locked
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": t0 + 10.0, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": t0 + 10.0, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 5.1},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_password_locked", d)
+        self.assertIs(d.get("password_required"), True)
+        self.assertIn("宽限期已到期或为立即锁屏", d.get("error", ""))
+
+        # 10) 免密宽限期唤醒超过 0.6s 仍锁屏触发兜底 stop_saver 一次，且超时仍锁屏归因 wake_timeout_screen_locked
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 0.7},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 + 6.5},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_screen_locked", d)
+        self.assertIs(d.get("screen_locked"), True)
+        self.assertIs(d.get("password_required"), False)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 1)
+
+    def test_dispatch_exit11_preserves_ax_lock_diagnostics_in_state_and_log(self):
+        """派发返回 code=11 且携带 ax_helper 锁屏/休眠诊断字段时，gemini-app-run 必须将全部诊断字段保留到 task state JSON 与失败日志中。"""
+        diag_payload = {
+            "error": "Gemini.app 已运行但未能获取主窗口（macOS 免密唤醒过渡期连续无法确认锁屏宽限状态）",
+            "screen_locked": True,
+            "display_asleep": False,
+            "password_required": True,
+            "keybag_lock_state": 0,
+            "grace_remaining_sec": 0,
+            "screen_saver_running": True,
+            "window_unavailable_reason": "wake_aborted_indeterminate",
+        }
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_DISPATCH_FAIL_ON_CALLS": "[1]",
+                "FAKE_DISPATCH_FAIL_CODE": "11",
+                "FAKE_DISPATCH_FAIL_EXTRA_JSON": json.dumps(diag_payload, ensure_ascii=False),
+            },
         )
-        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-        data = json.loads(r.stdout.strip())
-        targets = [float(x) for x in data["message"].split(",") if x]
-        self.assertTrue(targets, data)
-        self.assertEqual(targets[0], 0.0, targets)
-        self.assertIn(1.0, targets)
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 11, (p.stdout, p.stderr))
+        self.assertIn("screen_locked=True", p.stderr)
+        self.assertIn("keybag_lock_state=0", p.stderr)
+        self.assertIn("window_unavailable_reason=wake_aborted_indeterminate", p.stderr)
+
+        task_files = list((self.state_dir / "tasks").glob("*.json"))
+        self.assertEqual(len(task_files), 1, task_files)
+        st = json.loads(task_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(st.get("status"), "failed")
+        self.assertEqual(st.get("exit_code"), 11)
+        self.assertIs(st.get("screen_locked"), True)
+        self.assertIs(st.get("display_asleep"), False)
+        self.assertIs(st.get("password_required"), True)
+        self.assertEqual(st.get("keybag_lock_state"), 0)
+        self.assertEqual(st.get("grace_remaining_sec"), 0)
+        self.assertIs(st.get("screen_saver_running"), True)
+        self.assertEqual(st.get("window_unavailable_reason"), "wake_aborted_indeterminate")
+
+    def test_prepare_pool_exit11_logs_ax_lock_diagnostics(self):
+        """prepare-pool 遇到 prepare-pool-slot 返回 code=11 及锁屏/休眠诊断字段时，失败日志须保留对应诊断字段。"""
+        prep_fail = {
+            "ok": False,
+            "code": 11,
+            "error": "Gemini.app 已运行但未能获取主窗口（macOS 显示器当前处于休眠/息屏状态）",
+            "screen_locked": False,
+            "display_asleep": True,
+            "password_required": False,
+            "keybag_lock_state": 0,
+            "screen_saver_running": False,
+            "window_unavailable_reason": "wake_timeout_display_asleep",
+        }
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={"FAKE_PREPARE_POOL_FAIL_JSON": json.dumps(prep_fail, ensure_ascii=False)},
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--count", "1"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 11, (p.stdout, p.stderr))
+        self.assertIn("display_asleep=True", p.stderr)
+        self.assertIn("window_unavailable_reason=wake_timeout_display_asleep", p.stderr)
+
+    def test_native_helper_wake_display_asleep_stopsaver_retry_and_malformed_input(self):
+        """原生 helper 唤醒状态机回归：displayAsleep+has_window 不误返 wake_ok、黑屏→亮屏节流重试 stopSaver、中止释放保活、畸形帧有限步收束不死循环。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+
+        def run_wake(frames, extra_args=None, timeout=5.0):
+            cmd = [str(HELPER_BIN), "self-test-wake-transition", "--frames-json", json.dumps(frames)]
+            if extra_args:
+                cmd.extend(extra_args)
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            data = json.loads(p.stdout.strip())
+            return p.returncode, data
+
+        t0 = 1_700_000_000.0
+        grace_ok_lt = t0 + 3600.0
+
+        # 1) displayAsleep=True 且 has_window=True（残留 AX 句柄）绝不误返 wake_ok，超时必须归因 wake_timeout_display_asleep
+        rc, d = run_wake([
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0},
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.30},
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 6.50},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_display_asleep", d)
+        self.assertIs(d.get("display_asleep"), True)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
+
+        # 2) displayAsleep=True + has_window=True -> 仅在 display_asleep 翻转 False 后才返回 wake_ok
+        rc, d = run_wake([
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0},
+            {"screen_locked": False, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.30},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 0.60},
+        ])
+        self.assertEqual(rc, 0, d)
+        self.assertIs(d.get("ok"), True)
+        self.assertIs(d.get("display_asleep"), False)
+        self.assertEqual(d["step_timings_ms"]["poll_steps"], 1)
+
+        # 3) 黑屏态(display_asleep=True + screen_saver_running=True)首帧不消耗 stopSaver，亮屏后按 0.8s 节流重试直到解盾成功
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.15},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.30},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.50},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 1.15},
+            {"screen_locked": False, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": None, "screen_saver_running": False, "has_window": True, "timestamp": t0 + 1.30},
+        ])
+        self.assertEqual(rc, 0, d)
+        self.assertEqual(d["step_timings_ms"]["spawn_wake_count"], 1)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 2)
+
+        # 4) 持续屏保护盾态下 stopSaver 受上限 3 次约束；indeterminate 防抖帧绝不调用 stopSaver 且中止时回调释放保活
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.90},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 1.80},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 2.70},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 6.50},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_screen_locked", d)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 3)
+
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 0.20},
+            {"screen_locked": True, "display_asleep": False, "lock_ui_showing": None, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": True, "has_window": False, "timestamp": t0 + 1.50},
+        ])
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_aborted_indeterminate", d)
+        self.assertEqual(d["step_timings_ms"]["stop_saver_count"], 0)
+        self.assertEqual(d["step_timings_ms"]["abort_release_count"], 1)
+
+        # 5) 畸形输入防死循环：单帧未达超时、重复静止时间戳 + 超大 timeout、倒退时间戳均须在有限步内快速终止
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+        ], timeout=3.0)
+        self.assertEqual(rc, 11, d)
+        self.assertEqual(d.get("window_unavailable_reason"), "wake_timeout_screen_locked", d)
+        self.assertLessEqual(d["step_timings_ms"]["poll_steps"], 256)
+
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+        ], extra_args=["--timeout-sec", "99999"], timeout=3.0)
+        self.assertEqual(rc, 11, d)
+        self.assertLessEqual(d["step_timings_ms"]["poll_steps"], 256)
+
+        rc, d = run_wake([
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 - 10.0},
+            {"screen_locked": True, "display_asleep": True, "lock_ui_showing": False, "keybag_lock_state": 0, "screen_locked_time": grace_ok_lt, "screen_saver_running": False, "has_window": False, "timestamp": t0 - 20.0},
+        ], extra_args=["--timeout-sec", "99999"], timeout=3.0)
+        self.assertEqual(rc, 11, d)
+        self.assertLessEqual(d["step_timings_ms"]["poll_steps"], 256)
+
+    def test_followup_dispatch_exit11_preserves_ax_lock_diagnostics_in_state_and_log(self):
+        """--conv-id 追问失败返回 code=11 且携带锁屏/休眠诊断字段时，gemini-app-run 须在 state JSON 与日志中保留全部诊断字段。"""
+        cid = "sidebar.conversation.c_fu_lock11"
+        cont_fail = {
+            "ok": False,
+            "code": 11,
+            "error": "未能读取 Gemini 主窗口或侧边栏，无法续跑（macOS 当前处于真密码锁屏状态）",
+            "screen_locked": True,
+            "display_asleep": True,
+            "password_required": True,
+            "keybag_lock_state": 1,
+            "grace_remaining_sec": 0,
+            "screen_saver_running": False,
+            "window_unavailable_reason": "password_locked",
+        }
+        env = self._base_env(
+            connected=[self.parent_a],
+            extra={
+                "FAKE_CONV_STATUS_SEQ": json.dumps(["idle"]),
+                "FAKE_CONTINUE_FAIL_JSON": json.dumps(cont_fail, ensure_ascii=False),
+            },
+        )
+        p = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--conv-id", cid, "--timeout", "1", "--poll", "0.2"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 11, (p.stdout, p.stderr))
+        self.assertIn("screen_locked=True", p.stderr)
+        self.assertIn("display_asleep=True", p.stderr)
+        self.assertIn("keybag_lock_state=1", p.stderr)
+        self.assertIn("window_unavailable_reason=password_locked", p.stderr)
+
+        task_files = list((self.state_dir / "tasks").glob("*.json"))
+        self.assertEqual(len(task_files), 1, task_files)
+        st = json.loads(task_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(st.get("status"), "failed")
+        self.assertEqual(st.get("exit_code"), 11)
+        self.assertIs(st.get("screen_locked"), True)
+        self.assertIs(st.get("display_asleep"), True)
+        self.assertIs(st.get("password_required"), True)
+        self.assertEqual(st.get("keybag_lock_state"), 1)
+        self.assertEqual(st.get("window_unavailable_reason"), "password_locked")
+
+    def test_composer_ready_and_read_model_timeouts_cover_wake_poll_window(self):
+        """inspect_composer_draft 与 probe_model_tier 调用 helper 的超时必须 >= 10s，大于 kWakePollTimeoutSec(6.0s)。"""
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_timeout_check", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        recorded: list[tuple[list[str], float | None]] = []
+
+        def fake_run_helper_json(args, timeout_sec=None):
+            recorded.append((list(args), timeout_sec))
+            if args and args[0] == "composer-ready":
+                return 0, {"ok": True, "composer_has_draft": False, "composer_draft_len": 0}
+            return 0, {"ok": True, "model_readable": True, "model_tier": "Pro"}
+
+        orig = mod.run_helper_json
+        mod.run_helper_json = fake_run_helper_json
+        try:
+            mod.inspect_composer_draft(include_text=False)
+            mod.probe_model_tier()
+        finally:
+            mod.run_helper_json = orig
+
+        by_cmd = {args[0]: timeout for args, timeout in recorded}
+        self.assertIn("composer-ready", by_cmd)
+        self.assertIn("read-model", by_cmd)
+        self.assertGreaterEqual(by_cmd["composer-ready"], 10.0)
+        self.assertGreaterEqual(by_cmd["read-model"], 10.0)
+
+    def test_ax_helper_static_guards_keepalive_early_exit_and_skip_post_wait(self):
+        """源码静态护栏：进程级防息屏断言边界、continue/stop/rename 锁屏早退、dispatch reuse 分支 skipPostWait 透传、建窗守卫不覆盖及诊断一致。"""
+        src = (WORK_DIR / "ax_helper.swift").read_text(encoding="utf-8")
+
+        # 1) P0-1: 进程级防息屏断言实现与 fail-safe 顺序边界
+        self.assertIn("import IOKit.pwr_mgt", src)
+        self.assertIn("kIOPMAssertionTypePreventUserIdleDisplaySleep", src)
+        self.assertIn("IOPMAssertionCreateWithName", src)
+        self.assertIn("IOPMAssertionRelease", src)
+        self.assertIn("func acquireDisplaySleepAssertionIfNeeded()", src)
+        self.assertIn("func releaseDisplaySleepAssertion()", src)
+
+        for fn_sig in (
+            "func getMainWindowWithSafeWakeDetailed(_ axApp: AXUIElement) -> WakeLoopOutcome<AXUIElement> {",
+            "func ensureMainWindowDetailed(_ axApp: AXUIElement, app: NSRunningApplication) -> WakeLoopOutcome<AXUIElement> {",
+        ):
+            start = src.index(fn_sig)
+            body = src[start:start + 2600]
+            snap_pos = body.index("let entrySnap = readScreenLockSleepSnapshot()")
+            fail_safe_pos = body.index("if entrySnap.isPasswordRequiredFailSafe {")
+            get_mw_pos = body.index("getMainWindow(axApp)")
+            acq_pos = body.index("acquireDisplaySleepAssertionIfNeeded()")
+            self.assertLess(snap_pos, fail_safe_pos, fn_sig)
+            self.assertLess(fail_safe_pos, get_mw_pos, fn_sig)
+            self.assertLess(fail_safe_pos, acq_pos, fn_sig)
+
+        # 2) P1-4: 建窗前二次守卫严禁再用旧 wakeFailure ?? 覆盖 preCreateSnap
+        pre_guard_start = src.index("let preCreateSnap = readScreenLockSleepSnapshot()")
+        pre_guard_block = src[pre_guard_start:pre_guard_start + 800]
+        self.assertNotIn("wakeFailure ??", pre_guard_block)
+
+        # 3) P0-2: continue-conv / stop-conv / rename-conv 遇到 getMainWindowWithSafeWakeDetailed 失败须在 ensureSidebarVisible 之前早退
+        for cmd_marker in ('if cmd == "continue-conv" {', 'if cmd == "stop-conv" || cmd == "click-stop" {', 'if cmd == "rename-conv" {'):
+            start = src.index(cmd_marker)
+            block = src[start:start + 3000]
+            wake_pos = block.index("switch getMainWindowWithSafeWakeDetailed(axApp)")
+            sidebar_pos = block.index("guard ensureSidebarVisible(axApp)")
+            between = block[wake_pos:sidebar_pos]
+            self.assertIn("case .failed(let failure):", between, cmd_marker)
+            self.assertIn("emitAndExit(JSONResult(", between, cmd_marker)
+            self.assertIn("code: 11,", between, cmd_marker)
+            self.assertIn("window_unavailable_reason: failure.reason.rawValue", between, cmd_marker)
+
+        # 4) P1-1: dispatch 两个分支均须向 inputAndSendPromptBackground 透传 skipPostWait
+        disp_start = src.index('if cmd == "dispatch" {')
+        disp_end = src.index("func toolConfirmationName(", disp_start)
+        disp_block = src[disp_start:disp_end]
+        send_lines = [ln.strip() for ln in disp_block.splitlines() if "inputAndSendPromptBackground(" in ln]
+        self.assertEqual(len(send_lines), 2, send_lines)
+        for ln in send_lines:
+            self.assertIn("skipPostWait: skipPostWait", ln, send_lines)
+
+        # 5) P1-5: dump 使用 ensureMainWindowDetailed；conv-status 附带 screen_locked/display_asleep 诊断
+        dump_start = src.index('if cmd == "dump" {')
+        dump_block = src[dump_start:dump_start + 900]
+        self.assertIn("ensureMainWindowDetailed(axApp, app: app)", dump_block)
+        cs_start = src.index('if cmd == "conv-status" {')
+        cs_end = src.index('if cmd == "continue-conv" {', cs_start)
+        cs_block = src[cs_start:cs_end]
+        self.assertIn("screen_locked: failure.snapshot.screenLocked", cs_block)
+        self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
+
+
+
+
+class TestFixedPoolSlots(unittest.TestCase):
+    def setUp(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_mod", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.mod = mod
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="gapp-fixed-pool-"))
+        self.mount_a = self.tmpdir / "Projects"
+        self.mount_a.mkdir(parents=True, exist_ok=True)
+        self.child_a = self.mount_a / "app1"
+        self.child_a.mkdir(parents=True, exist_ok=True)
+        self.orig_pool_file = self.mod.POOL_FILE
+        self.orig_state_dir = self.mod.STATE_DIR
+        self.mod.STATE_DIR = self.tmpdir / "state"
+        self.mod.POOL_FILE = self.mod.STATE_DIR / "conv_pool.json"
+        self.orig_tasks_dir = self.mod.TASKS_DIR
+        self.mod.TASKS_DIR = self.mod.STATE_DIR / "tasks"
+
+    def tearDown(self):
+        self.mod.POOL_FILE = self.orig_pool_file
+        self.mod.STATE_DIR = self.orig_state_dir
+        self.mod.TASKS_DIR = self.orig_tasks_dir
+        import shutil; shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_prompt_contains_sync_execution_guard_and_continue_recovery_note(self):
+        for m in (str(self.child_a), str(self.mount_a)):
+            p_new = self.mod.build_prompt(self.child_a, m, "t1")
+            p_cont = self.mod.build_continue_prompt(self.child_a, m, "t1")
+            p_fup = self.mod.build_followup_prompt(self.child_a, m, "t1")
+            self.assertIn(self.mod.SYNC_EXECUTION_GUARD, p_new)
+            self.assertIn(self.mod.SYNC_EXECUTION_GUARD, p_cont)
+            self.assertIn(self.mod.CONTINUE_RECOVERY_NOTE, p_cont)
+            self.assertIn(self.mod.SYNC_EXECUTION_GUARD, p_fup)
+
+    def test_persistent_pool_file_path_resolution(self):
+        # Monkeypatched POOL_FILE takes precedence
+        self.assertEqual(self.mod.get_pool_file(), self.mod.POOL_FILE)
+        # Restore default POOL_FILE to test env override and production default
+        self.mod.POOL_FILE = self.mod._DEFAULT_POOL_FILE
+        old_env = os.environ.get("GEMINI_APP_RUN_STATE_DIR")
+        try:
+            os.environ["GEMINI_APP_RUN_STATE_DIR"] = str(self.tmpdir / "custom_state")
+            self.assertEqual(self.mod.get_pool_file(), self.mod.STATE_DIR / "conv_pool.json")
+            os.environ.pop("GEMINI_APP_RUN_STATE_DIR", None)
+            self.assertEqual(
+                self.mod.get_pool_file(),
+                Path.home() / ".local" / "state" / "geminidock" / "conv_pool.json",
+            )
+        finally:
+            if old_env is not None:
+                os.environ["GEMINI_APP_RUN_STATE_DIR"] = old_env
+            else:
+                os.environ.pop("GEMINI_APP_RUN_STATE_DIR", None)
+
+    def test_next_slot_index_and_build_pool_slot_title(self):
+        m = str(self.mount_a.resolve())
+        pool = {
+            "conversations": {
+                "c1": {"mount_dir": m, "slot_index": 1, "conv_title": "[任务槽] Projects #1"},
+                "c3": {"mount_dir": m, "conv_title": "[任务槽] Projects #3"},
+            }
+        }
+        self.assertEqual(self.mod.next_slot_index(pool, m), 2)
+        title = self.mod.build_pool_slot_title(m, 2)
+        self.assertEqual(title, "[任务槽] Projects #2")
+        self.assertLessEqual(len(title), self.mod.MAX_CONV_TITLE_CHARS)
+
+    def test_soft_reserve_two_tier_sorting_and_hard_guard(self):
+        m = str(self.mount_a.resolve())
+        now = time.time()
+        old_res = os.environ.get("GEMINI_APP_RUN_RESERVE_SEC")
+        old_hg = os.environ.get("GEMINI_APP_RUN_HARD_RESERVE_SEC")
+        os.environ["GEMINI_APP_RUN_RESERVE_SEC"] = "180"
+        os.environ["GEMINI_APP_RUN_HARD_RESERVE_SEC"] = "20"
+        try:
+            pool = {
+                "conversations": {
+                    # In 20s hard guard -> excluded
+                    "c_guard": {"mount_dir": m, "status": "idle", "turns": 0, "last_used_ts": now - 5, "reserved_until": now + 175, "last_done": True, "last_outcome": "done"},
+                    # Soft reserve (past 20s guard) -> tier 2
+                    "c_soft_newer": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": now - 30, "reserved_until": now + 150, "last_done": True, "last_outcome": "done"},
+                    "c_soft_older": {"mount_dir": m, "status": "idle", "turns": 5, "last_used_ts": now - 100, "reserved_until": now + 80, "last_done": True, "last_outcome": "done"},
+                    # Past reserve -> tier 1 (turns asc, last_used_ts asc)
+                    "c_free_2": {"mount_dir": m, "status": "idle", "turns": 4, "last_used_ts": now - 300, "reserved_until": now - 10, "last_done": True, "last_outcome": "done"},
+                    "c_free_1": {"mount_dir": m, "status": "idle", "turns": 2, "last_used_ts": now - 200, "reserved_until": 0.0, "last_done": True, "last_outcome": "done"},
+                }
+            }
+            pref, excl = self.mod.pool_candidates_for_mount(pool, m)
+            self.assertEqual(pref, ["c_free_1", "c_free_2", "c_soft_older", "c_soft_newer"])
+            self.assertIn("c_guard", excl)
+        finally:
+            if old_res is not None:
+                os.environ["GEMINI_APP_RUN_RESERVE_SEC"] = old_res
+            else:
+                os.environ.pop("GEMINI_APP_RUN_RESERVE_SEC", None)
+            if old_hg is not None:
+                os.environ["GEMINI_APP_RUN_HARD_RESERVE_SEC"] = old_hg
+            else:
+                os.environ.pop("GEMINI_APP_RUN_HARD_RESERVE_SEC", None)
+
+    def test_graded_failure_recovery_and_prune_idle_retains_timeout_slots(self):
+        m = str(self.mount_a.resolve())
+        pool = {
+            "conversations": {
+                "c_timeout": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 200.0, "last_done": False, "last_outcome": "timeout"},
+                "c_attn": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "last_done": False, "last_outcome": "needs_attention"},
+                "c_mismatch": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "last_done": False, "last_outcome": "mount_mismatch"},
+                "c_done1": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 150.0, "last_done": True, "last_outcome": "done"},
+                "c_done2": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 140.0, "last_done": True, "last_outcome": "done"},
+            }
+        }
+        pref, excl = self.mod.pool_candidates_for_mount(pool, m)
+        self.assertIn("c_timeout", pref)
+        self.assertIn("c_attn", excl)
+        self.assertIn("c_mismatch", excl)
+        pruned = self.mod.prune_idle_pool_entries(pool, max_idle_per_mount=3)
+        self.assertEqual(pruned, 2)
+        self.assertIn("c_timeout", pool["conversations"])
+        self.assertNotIn("c_attn", pool["conversations"])
+        self.assertNotIn("c_mismatch", pool["conversations"])
+
+    def test_filter_preferred_convs_live_auto_prunes_zombie_slot(self):
+        m = str(self.mount_a.resolve())
+        pool = {
+            "conversations": {
+                "c_zombie": {"mount_dir": m, "status": "idle", "turns": 0, "last_used_ts": 100.0},
+            }
+        }
+        orig_run = self.mod.run_helper_json
+        self.mod.run_helper_json = lambda args, timeout_sec=None: (
+            0, {"ok": True, "gemini_running": True, "conv_found": False, "message": "not found"}
+        )
+        try:
+            pref, excl, dirty = self.mod.filter_preferred_convs_live(["c_zombie"], [], pool)
+            self.assertEqual(pref, [])
+            self.assertIn("c_zombie", excl)
+            self.assertTrue(dirty)
+            self.assertNotIn("c_zombie", pool["conversations"])
+        finally:
+            self.mod.run_helper_json = orig_run
+
+    def test_dispatch_new_conversation_locked_forbids_wild_conv(self):
+        m = str(self.mount_a.resolve())
+        self.mod.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.mod.save_pool({
+            "conversations": {
+                "c1": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "conv_title": "[任务槽] Projects #1", "slot_index": 1},
+                "c2": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "conv_title": "[任务槽] Projects #2", "slot_index": 2},
+            }
+        })
+        seen_calls = []
+        orig_run = self.mod.run_helper_json
+        self.mod.run_helper_json = lambda args, timeout_sec=None: (seen_calls.append(list(args)) or (0, {"ok": True, "conv_id": "c2", "mount_dir": m}))
+        try:
+            code, resp, new_cid = self.mod.dispatch_new_conversation_locked(
+                self.child_a, m, "prompt", "t1", os.getpid(), {"c1"}, False, allow_folder_menu=False
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(new_cid, "c2")
+            self.assertEqual(len(seen_calls), 1)
+            self.assertIn("--no-extra-scan", seen_calls[0])
+            self.assertNotIn("--allow-folder-menu", seen_calls[0])
+            # When all slots excluded, returns code 13 without calling helper
+            seen_calls.clear()
+            code2, resp2, cid2 = self.mod.dispatch_new_conversation_locked(
+                self.child_a, m, "prompt", "t2", os.getpid(), {"c1", "c2"}, False, allow_folder_menu=False
+            )
+            self.assertEqual(code2, 13)
+            self.assertEqual(cid2, "")
+            self.assertEqual(seen_calls, [])
+        finally:
+            self.mod.run_helper_json = orig_run
+
+    def test_latest_task_needs_attention_excluded_when_last_done_missing(self):
+        m = str(self.mount_a.resolve())
+        self.mod.TASKS_DIR.mkdir(parents=True, exist_ok=True)
+        (self.mod.TASKS_DIR / "t1.json").write_text(
+            json.dumps({"conv_id": "c_legacy_attn", "started_ts": 200.0, "status": "partial", "app_state": "needs_attention"}),
+            encoding="utf-8",
+        )
+        (self.mod.TASKS_DIR / "t2.json").write_text(
+            json.dumps({"conv_id": "c_legacy_timeout", "started_ts": 200.0, "status": "timeout", "app_state": "stopped"}),
+            encoding="utf-8",
+        )
+        pool = {
+            "conversations": {
+                "c_legacy_attn": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0},
+                "c_legacy_timeout": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0},
+            }
+        }
+        pref, excl = self.mod.pool_candidates_for_mount(pool, m)
+        self.assertIn("c_legacy_attn", excl)
+        self.assertIn("c_legacy_timeout", pref)
 
 
 if __name__ == "__main__":
