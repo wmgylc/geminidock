@@ -51,6 +51,17 @@ LOCK_HOLD_LOG_FILE = STATE_DIR / "lock_hold.jsonl"
 HELPER_METRICS_FILE = STATE_DIR / "helper_metrics.jsonl"
 APP_HEALTH_STATE_FILE = STATE_DIR / "app_health.json"
 POOL_FILE = STATE_DIR / "conv_pool.json"
+_DEFAULT_POOL_FILE = POOL_FILE
+PERSISTENT_POOL_FILE = Path.home() / ".local" / "state" / "geminidock" / "conv_pool.json"
+LEGACY_POOL_FILE = Path("/tmp/gemini-app-run-state/conv_pool.json")
+
+
+def get_pool_file() -> Path:
+    if POOL_FILE != _DEFAULT_POOL_FILE:
+        return POOL_FILE
+    if os.environ.get("GEMINI_APP_RUN_STATE_DIR", "").strip():
+        return STATE_DIR / "conv_pool.json"
+    return PERSISTENT_POOL_FILE
 
 
 def _default_parent_roots() -> list[str]:
@@ -173,8 +184,9 @@ EXTEND_ACTIVE_WINDOW_SEC = 600.0
 RESERVE_SECONDS = 2 * 60 * 60
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
-# 依据: 侧栏改名仅做菜单定位与输入确认，10 秒超时足够且失败不拖慢派发
-RENAME_HELPER_TIMEOUT_SEC = 10.0
+DOCK_CONV_PREFIX = "[Dock]"
+# 依据: 实测侧栏历史较多时单次重命名约 10-12 秒，20 秒上限可避免预建槽位擦边超时
+RENAME_HELPER_TIMEOUT_SEC = 20.0
 # 侧栏编号取运行目录名生成的 4 位短号
 APP_TAG_LEN = 4
 # 依据: 任务书约定仍在产出时每次自动延长 30 分钟(1800 秒)
@@ -1217,6 +1229,10 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
             idx += 1
 
 
+SYNC_EXECUTION_GUARD = "严禁启动异步后台子 Agent 并结束回合等待回调（回调唤醒轮可能丢失文件写入工具）；请在当前主回合内直接完成读写与落盘。"
+CONTINUE_RECOVERY_NOTE = "若上一轮在异步回调中已完成分析但缺少文件写入工具，请直接用本回合已恢复的写入工具把完整结果写入上述 result.md 并最后一行单独写 DONE。"
+
+
 def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     """根据实际挂载根目录生成给 Gemini 的开场词。
 
@@ -1231,6 +1247,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
             f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
             f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"{SYNC_EXECUTION_GUARD}"
             f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
@@ -1239,6 +1256,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
         f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
         f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"{SYNC_EXECUTION_GUARD}"
         f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
     )
 
@@ -1251,12 +1269,14 @@ def build_continue_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
         return (
             f"继续按 .gemini-task/{task_id}/brief.md 做完剩下的项，"
             f"接着往 result.md 追加，全部做完最后一行写 DONE。"
+            f"{CONTINUE_RECOVERY_NOTE}{SYNC_EXECUTION_GUARD}"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
         f"继续按 {rel_task}/brief.md 做完剩下的项，"
         f"接着往 {rel_task}/result.md 追加，全部做完最后一行写 DONE。"
+        f"{CONTINUE_RECOVERY_NOTE}{SYNC_EXECUTION_GUARD}"
     )
 
 
@@ -1269,6 +1289,7 @@ def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
             f"【追问】沿用本对话上下文，读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"把本次追问的结果分批写进新的 .gemini-task/{task_id}/result.md，"
             f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"{SYNC_EXECUTION_GUARD}"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
@@ -1276,6 +1297,7 @@ def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
         f"【追问】沿用本对话上下文，项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，把本次追问的结果分批写进新的 {rel_task}/result.md，"
         f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"{SYNC_EXECUTION_GUARD}"
     )
 
 
@@ -1479,10 +1501,14 @@ def save_state(state_file: Path, state: dict):
 
 
 def load_pool() -> dict:
-    if not POOL_FILE.exists():
-        return {"conversations": {}}
+    pool_path = get_pool_file()
+    if not pool_path.exists():
+        if pool_path == PERSISTENT_POOL_FILE and LEGACY_POOL_FILE.exists():
+            pool_path = LEGACY_POOL_FILE
+        else:
+            return {"conversations": {}}
     try:
-        data = json.loads(POOL_FILE.read_text(encoding="utf-8"))
+        data = json.loads(pool_path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("conversations"), dict):
             return data
     except Exception:
@@ -1498,6 +1524,112 @@ def get_reserve_sec() -> float:
         except ValueError:
             pass
     return float(RESERVE_SECONDS)
+
+
+def next_slot_index(pool: dict, mount_dir: str) -> int:
+    """为 mount_dir 返回最小未占用的正整数槽位号 (1, 2, 3...)。"""
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    used: set[int] = set()
+    for entry in (pool.get("conversations") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        emount_raw = entry.get("mount_dir") or ""
+        emount = os.path.realpath(emount_raw) if emount_raw else ""
+        if mount_canon and emount != mount_canon:
+            continue
+        raw_idx = entry.get("slot_index")
+        if raw_idx is not None:
+            try:
+                val = int(raw_idx)
+                if val > 0:
+                    used.add(val)
+                    continue
+            except (ValueError, TypeError):
+                pass
+        for title_key in ("conv_title", "pending_conv_title"):
+            title = str(entry.get(title_key) or "")
+            m = re.search(r"#(\d+)$", title.strip())
+            if m:
+                val = int(m.group(1))
+                if val > 0:
+                    used.add(val)
+                    break
+    idx = 1
+    while idx in used:
+        idx += 1
+    return idx
+
+
+def get_dock_conv_prefix() -> str:
+    raw = os.environ.get("GEMINI_APP_DOCK_PREFIX", "").strip()
+    return raw or DOCK_CONV_PREFIX
+
+
+def ensure_dock_prefix(title: str, prefix: str | None = None) -> str:
+    clean_title = " ".join(str(title or "").split()).strip()
+    if not clean_title:
+        return ""
+    clean_prefix = (get_dock_conv_prefix() if prefix is None else str(prefix).strip()) or DOCK_CONV_PREFIX
+    if clean_title.startswith(clean_prefix):
+        return clean_title[:MAX_CONV_TITLE_CHARS]
+    return f"{clean_prefix} {clean_title}"[:MAX_CONV_TITLE_CHARS]
+
+
+def build_dock_pool_title(mount_dir: str, slot_index: int | None = None, prefix: str | None = None) -> str:
+    clean_prefix = (get_dock_conv_prefix() if prefix is None else str(prefix).strip()) or DOCK_CONV_PREFIX
+    name = Path(os.path.realpath(mount_dir)).name if mount_dir else "默认"
+    if not name:
+        name = "默认"
+    if slot_index is not None:
+        try:
+            idx_val = int(slot_index)
+        except (ValueError, TypeError):
+            idx_val = 0
+        if idx_val > 0:
+            suffix = f" #{idx_val}"
+            max_name = MAX_CONV_TITLE_CHARS - len(clean_prefix) - 1 - len(suffix)
+            if max_name >= 1:
+                return f"{clean_prefix} {name[:max_name]}{suffix}"[:MAX_CONV_TITLE_CHARS]
+            return f"{clean_prefix}{suffix}"[:MAX_CONV_TITLE_CHARS]
+    return f"{clean_prefix} {name}"[:MAX_CONV_TITLE_CHARS]
+
+
+def build_dock_new_conv_title(
+    project_dir: Path,
+    brief_stem: str,
+    tag: str,
+    line_name: str = "",
+    prefix: str | None = None,
+) -> str:
+    clean_prefix = (get_dock_conv_prefix() if prefix is None else str(prefix).strip()) or DOCK_CONV_PREFIX
+    clean_tag = "".join(ch for ch in str(tag or "") if ch.isalnum())[-APP_TAG_LEN:] or "0000"
+    suffix = f"·#{clean_tag}"
+    clean_brief = " ".join(str(brief_stem or "").split()).strip() or "任务"
+    clean_line = " ".join(str(line_name or "").split()).strip()
+    if clean_line:
+        if clean_line.startswith(clean_prefix):
+            item_head = clean_line[len(clean_prefix):].strip()
+        else:
+            item_head = clean_line
+        if not item_head:
+            item_head = " ".join(str(project_dir.name or "").split()).strip() or "默认"
+    else:
+        item_head = " ".join(str(project_dir.name or "").split()).strip() or "默认"
+    # 保证 clean_prefix + 空格 + item_head + · + clean_brief + ·#tag 总长 <= MAX_CONV_TITLE_CHARS
+    rem = MAX_CONV_TITLE_CHARS - len(clean_prefix) - 1 - len(suffix) - 1
+    if rem <= 0:
+        return f"{clean_prefix}{suffix}"[:MAX_CONV_TITLE_CHARS]
+    if rem == 1:
+        return f"{clean_prefix} {item_head[:1]}{suffix}"[:MAX_CONV_TITLE_CHARS]
+    if len(item_head) + len(clean_brief) > rem:
+        head_cap = max(1, (rem * 2) // 3)
+        head_len = min(len(item_head), head_cap)
+        brief_len = min(len(clean_brief), max(1, rem - head_len))
+        # 若 brief 较短，把多余预算回补给 item_head
+        head_len = min(len(item_head), max(1, rem - brief_len))
+        item_head = item_head[:head_len]
+        clean_brief = clean_brief[:brief_len]
+    return f"{clean_prefix} {item_head}·{clean_brief}{suffix}"[:MAX_CONV_TITLE_CHARS]
 
 
 def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
@@ -1518,6 +1650,12 @@ def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
     return f"{clean_line}·{clean_brief}{suffix}"[:MAX_CONV_TITLE_CHARS]
 
 
+def _is_window_minimized_rename_error(err: str) -> bool:
+    text = str(err or "")
+    low = text.lower()
+    return ("最小化" in text) or ("隐藏" in text) or ("minimized" in low) or ("hidden" in low)
+
+
 def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool, str]:
     """调用 helper 给侧栏会话改名；失败只记警告、不抛异常、不影响派活。"""
     cid = (conv_id or "").strip()
@@ -1533,6 +1671,73 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     err = str(r_resp.get("error") or r_resp.get("message") or f"exit {r_code}")
     eprint(f"[gemini-app-run] 警告：重命名会话 {cid} 为「{title}」失败（code={r_code}：{err}），不影响任务继续。")
     return False, err
+
+
+def heal_pending_pool_renames(
+    current_cid: str = "",
+    skip_current_cid: bool = False,
+    last_rename_err: str = "",
+    max_others: int = 2,
+) -> int:
+    """在窗口非最小化时静默补改 conv_pool.json 中带有 rename_pending 的会话标题，永不阻断主任务。"""
+    if last_rename_err and _is_window_minimized_rename_error(last_rename_err):
+        return 0
+    healed = 0
+    try:
+        pool_peek = load_pool()
+        convs_peek = pool_peek.get("conversations") or {}
+        has_pending = any(
+            isinstance(e, dict)
+            and e.get("rename_pending")
+            and str(e.get("pending_conv_title") or "").strip()
+            and not (skip_current_cid and cid == current_cid)
+            for cid, e in convs_peek.items()
+        )
+        if not has_pending:
+            return 0
+        with fair_lock("heal-pending-rename", LOCK_PRIORITY_LOW, wait_sec=5.0) as locked:
+            if not locked:
+                return 0
+            pool = load_pool()
+            convs = pool.get("conversations") or {}
+            if current_cid and not skip_current_cid:
+                cur_entry = convs.get(current_cid)
+                if isinstance(cur_entry, dict) and cur_entry.get("rename_pending"):
+                    pending_title = str(cur_entry.get("pending_conv_title") or "").strip()
+                    if pending_title:
+                        ok, err = rename_conversation_best_effort(current_cid, pending_title)
+                        if ok:
+                            cur_entry["conv_title"] = pending_title
+                            cur_entry.pop("rename_pending", None)
+                            cur_entry.pop("pending_conv_title", None)
+                            save_pool(pool)
+                            healed += 1
+                        elif _is_window_minimized_rename_error(err):
+                            return healed
+            others_tried = 0
+            for cid, entry in list(convs.items()):
+                if others_tried >= max_others:
+                    break
+                if cid == current_cid:
+                    continue
+                if not isinstance(entry, dict) or not entry.get("rename_pending"):
+                    continue
+                pending_title = str(entry.get("pending_conv_title") or "").strip()
+                if not pending_title:
+                    continue
+                others_tried += 1
+                ok, err = rename_conversation_best_effort(cid, pending_title)
+                if ok:
+                    entry["conv_title"] = pending_title
+                    entry.pop("rename_pending", None)
+                    entry.pop("pending_conv_title", None)
+                    save_pool(pool)
+                    healed += 1
+                elif _is_window_minimized_rename_error(err):
+                    break
+    except Exception as exc:
+        eprint(f"[gemini-app-run] 警告：自动补改待重命名会话异常（忽略）：{exc}")
+    return healed
 
 
 def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
@@ -1580,9 +1785,11 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
 def save_pool(pool: dict):
     ensure_state_dirs()
     prune_idle_pool_entries(pool)
-    tmp = POOL_FILE.with_suffix(".tmp")
+    pool_path = get_pool_file()
+    pool_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pool_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(pool, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(POOL_FILE)
+    tmp.replace(pool_path)
 
 
 def reap_dead_pool_leases(pool: dict) -> bool:
@@ -1763,6 +1970,7 @@ def dispatch_new_conversation_locked(
     allow_open_panel: bool,
     conv_title: str = "",
     app_tag: str = "",
+    brief_stem: str = "",
 ) -> tuple[int, dict, str]:
     """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
     ensure_state_dirs()
@@ -1786,7 +1994,13 @@ def dispatch_new_conversation_locked(
             actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
             if new_cid:
                 convs = pool.setdefault("conversations", {})
-                prev_turns = int((convs.get(new_cid) or {}).get("turns") or 0)
+                prev_entry = convs.get(new_cid) or {}
+                prev_turns = int(prev_entry.get("turns") or 0)
+                target_title = (
+                    ensure_dock_prefix(conv_title)
+                    if conv_title
+                    else build_dock_new_conv_title(project_dir, brief_stem or "任务", app_tag or task_id[-APP_TAG_LEN:])
+                )
                 convs[new_cid] = {
                     "mount_dir": actual_mount_now,
                     "status": "busy",
@@ -1797,13 +2011,21 @@ def dispatch_new_conversation_locked(
                     "last_done": False,
                     "last_outcome": "running",
                 }
-                if conv_title:
-                    convs[new_cid]["conv_title"] = conv_title
+                if prev_entry.get("conv_title"):
+                    convs[new_cid]["conv_title"] = str(prev_entry.get("conv_title"))
                 if app_tag:
                     convs[new_cid]["app_tag"] = app_tag
                 save_pool(pool)
-                if conv_title:
-                    rename_conversation_best_effort(new_cid, conv_title)
+                if target_title:
+                    r_ok, _r_err = rename_conversation_best_effort(new_cid, target_title)
+                    if r_ok:
+                        convs[new_cid]["conv_title"] = target_title
+                        convs[new_cid].pop("rename_pending", None)
+                        convs[new_cid].pop("pending_conv_title", None)
+                    else:
+                        convs[new_cid]["rename_pending"] = True
+                        convs[new_cid]["pending_conv_title"] = target_title
+                    save_pool(pool)
     return code, resp, new_cid
 
 
@@ -2295,21 +2517,36 @@ def cmd_prepare_pool(args) -> int:
                 slot_idle_ready = data.get("slot_idle_ready")
                 if cid and slot_idle_ready is False:
                     slot_idle_ready = wait_prepared_slot_idle(cid, max_wait_sec=15.0)
+                rename_note = ""
                 if cid:
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
-                    pool.setdefault("conversations", {})[cid] = {
+                    slot_idx = next_slot_index(pool, mount_dir)
+                    slot_title = build_dock_pool_title(mount_dir, slot_idx)
+                    entry = {
                         "mount_dir": os.path.realpath(mount_dir),
                         "status": "idle",
                         "busy_pid": 0,
                         "task_id": "",
                         "turns": 0,
                         "last_used_ts": time.time(),
+                        "slot_index": slot_idx,
                     }
+                    pool.setdefault("conversations", {})[cid] = entry
+                    save_pool(pool)
+                    rename_ok, _rename_err = rename_conversation_best_effort(cid, slot_title)
+                    if rename_ok:
+                        entry["conv_title"] = slot_title
+                        entry.pop("rename_pending", None)
+                        entry.pop("pending_conv_title", None)
+                    else:
+                        entry["rename_pending"] = True
+                        entry["pending_conv_title"] = slot_title
+                        rename_note = "（重命名失败，待窗口非最小化时自动补改）"
                     save_pool(pool)
                 created += 1
                 suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
-                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
+                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}{rename_note}")
             else:
                 diag = extract_ax_lock_diagnostics(data)
                 diag_note = f" [{format_ax_lock_diagnostics(diag)}]" if diag else ""
@@ -2439,11 +2676,18 @@ def cmd_run(args) -> int:
     base_timeout_sec = args.timeout * 60.0
     line_name = (getattr(args, "line", None) or "").strip()
     app_tag = (getattr(args, "app_tag", None) or "").strip()
-    conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
-    if not conv_title and line_name:
-        conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
+    raw_conv_title = (getattr(args, "conv_title", None) or "").strip()
+    if raw_conv_title:
+        conv_title = ensure_dock_prefix(raw_conv_title)
+    elif line_name:
+        conv_title = build_dock_new_conv_title(
+            project_dir, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:], line_name=line_name
+        )
+    else:
+        conv_title = ""
     rename_ok = False
     rename_err = ""
+    rename_attempted_cid = ""
     state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
     state = {
         "line": line_name,
@@ -2606,16 +2850,31 @@ def cmd_run(args) -> int:
                                 "last_done": False,
                                 "last_outcome": "running",
                             }
-                            eff_title = conv_title or str(prev_entry.get("conv_title") or "")
+                            prev_title = str(prev_entry.get("conv_title") or "")
+                            if prev_title:
+                                convs[target_conv_id]["conv_title"] = prev_title
+                            if prev_entry.get("slot_index") is not None:
+                                convs[target_conv_id]["slot_index"] = prev_entry.get("slot_index")
+                            if prev_entry.get("rename_pending"):
+                                convs[target_conv_id]["rename_pending"] = True
+                            if prev_entry.get("pending_conv_title"):
+                                convs[target_conv_id]["pending_conv_title"] = str(prev_entry.get("pending_conv_title"))
                             eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
-                            if eff_title:
-                                convs[target_conv_id]["conv_title"] = eff_title
                             if eff_tag:
                                 convs[target_conv_id]["app_tag"] = eff_tag
                             save_pool(pool)
                             leased_conv_id = target_conv_id
                             if conv_title:
+                                rename_attempted_cid = target_conv_id
                                 rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
+                                if rename_ok:
+                                    convs[target_conv_id]["conv_title"] = conv_title
+                                    convs[target_conv_id].pop("rename_pending", None)
+                                    convs[target_conv_id].pop("pending_conv_title", None)
+                                else:
+                                    convs[target_conv_id]["rename_pending"] = True
+                                    convs[target_conv_id]["pending_conv_title"] = conv_title
+                                save_pool(pool)
                         else:
                             if c_resp.get("timeout"):
                                 code = 13
@@ -2782,9 +3041,17 @@ def cmd_run(args) -> int:
                                 eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
+                        resp_dispatch_mode = str(resp.get("dispatch_mode") or "reuse")
                         if cid:
+                            target_title = conv_title
+                            if not target_title and resp_dispatch_mode != "reuse":
+                                target_title = build_dock_new_conv_title(
+                                    project_dir, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:]
+                                )
+                                conv_title = target_title
                             convs = pool.setdefault("conversations", {})
-                            prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
+                            prev_entry = convs.get(cid) or {}
+                            prev_turns = int(prev_entry.get("turns") or 0)
                             convs[cid] = {
                                 "mount_dir": actual_mount_now,
                                 "status": "busy",
@@ -2795,14 +3062,31 @@ def cmd_run(args) -> int:
                                 "last_done": False,
                                 "last_outcome": "running",
                             }
-                            if conv_title:
-                                convs[cid]["conv_title"] = conv_title
-                            if app_tag:
-                                convs[cid]["app_tag"] = app_tag
+                            prev_title = str(prev_entry.get("conv_title") or "")
+                            if prev_title:
+                                convs[cid]["conv_title"] = prev_title
+                            if prev_entry.get("slot_index") is not None:
+                                convs[cid]["slot_index"] = prev_entry.get("slot_index")
+                            if prev_entry.get("rename_pending"):
+                                convs[cid]["rename_pending"] = True
+                            if prev_entry.get("pending_conv_title"):
+                                convs[cid]["pending_conv_title"] = str(prev_entry.get("pending_conv_title"))
+                            eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
+                            if eff_tag:
+                                convs[cid]["app_tag"] = eff_tag
                             save_pool(pool)
                             leased_conv_id = cid
-                            if conv_title:
-                                rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
+                            if target_title:
+                                rename_attempted_cid = cid
+                                rename_ok, rename_err = rename_conversation_best_effort(cid, target_title)
+                                if rename_ok:
+                                    convs[cid]["conv_title"] = target_title
+                                    convs[cid].pop("rename_pending", None)
+                                    convs[cid].pop("pending_conv_title", None)
+                                else:
+                                    convs[cid]["rename_pending"] = True
+                                    convs[cid]["pending_conv_title"] = target_title
+                                save_pool(pool)
                     elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
@@ -2943,6 +3227,12 @@ def cmd_run(args) -> int:
     if restore_sec is not None:
         state["restore_sec"] = restore_sec
     save_state(state_file, state)
+    cur_cid_for_heal = leased_conv_id or resp.get("conv_id") or ""
+    heal_pending_pool_renames(
+        current_cid=cur_cid_for_heal,
+        skip_current_cid=bool(rename_attempted_cid and rename_attempted_cid == cur_cid_for_heal),
+        last_rename_err=rename_err if (rename_attempted_cid and not rename_ok) else "",
+    )
 
     skip_note = "，已后台跳过备份上限提示" if backup_skipped else ""
     conv_note = f"，会话={leased_conv_id}" if leased_conv_id else ""
@@ -3356,6 +3646,7 @@ def cmd_run(args) -> int:
                                             allow_open_panel,
                                             conv_title=conv_title,
                                             app_tag=app_tag,
+                                            brief_stem=brief_src.stem,
                                         )
                                         if r_code == 0 and r_resp.get("ok"):
                                             leased_conv_id = new_cid
