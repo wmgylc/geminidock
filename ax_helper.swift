@@ -1680,8 +1680,7 @@ func selectReusableMountedConversation(
     _ axApp: AXUIElement,
     mountCanonical: String,
     preferredConvIds: [String],
-    excludedConvIds: Set<String>,
-    allowExtraScan: Bool = true
+    excludedConvIds: Set<String>
 ) -> ReuseSelectionOutcome {
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
         return ReuseSelectionOutcome(
@@ -1722,22 +1721,20 @@ func selectReusableMountedConversation(
     }
 
     // 2. 其次扫描侧边栏其他未排除的空闲自动化会话（仅限最多 kMaxReuseScanCandidates 条）
-    if allowExtraScan {
-        var extraCount = 0
-        for it in allItems {
-            if seen.contains(it.id) { continue }
-            if excludedConvIds.contains(it.id) {
-                continue
-            }
-            if isSidebarItemBusyOrNeedsAttention(it.desc) {
-                skippedBusy += 1
-                continue
-            }
-            orderedCandidates.append((it, false))
-            seen.insert(it.id)
-            extraCount += 1
-            if extraCount >= kMaxReuseScanCandidates { break }
+    var extraCount = 0
+    for it in allItems {
+        if seen.contains(it.id) { continue }
+        if excludedConvIds.contains(it.id) {
+            continue
         }
+        if isSidebarItemBusyOrNeedsAttention(it.desc) {
+            skippedBusy += 1
+            continue
+        }
+        orderedCandidates.append((it, false))
+        seen.insert(it.id)
+        extraCount += 1
+        if extraCount >= kMaxReuseScanCandidates { break }
     }
 
     for cand in orderedCandidates {
@@ -3317,7 +3314,6 @@ if cmd == "dispatch" {
     var prompt = ""
     var targetModel = ""
     var allowFolderMenu = false
-    var noExtraScan = false
     var skipPostWait = false
     var preferredConvIds: [String] = []
     var excludedConvIds: Set<String> = []
@@ -3343,9 +3339,6 @@ if cmd == "dispatch" {
             i += 2
         } else if args[i] == "--allow-folder-menu" {
             allowFolderMenu = true
-            i += 1
-        } else if args[i] == "--no-extra-scan" {
-            noExtraScan = true
             i += 1
         } else if args[i] == "--skip-post-wait" {
             skipPostWait = true
@@ -3418,8 +3411,7 @@ if cmd == "dispatch" {
         axApp,
         mountCanonical: resolvedMount,
         preferredConvIds: preferredConvIds,
-        excludedConvIds: excludedConvIds,
-        allowExtraScan: !noExtraScan
+        excludedConvIds: excludedConvIds
     )
     if reuse.ok, let cid = reuse.convId {
         selectedConvId = cid

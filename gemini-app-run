@@ -184,6 +184,7 @@ EXTEND_ACTIVE_WINDOW_SEC = 600.0
 RESERVE_SECONDS = 2 * 60 * 60
 # 依据: 2026-12-11 任务书定侧栏标题总长不超过 28 字，避免被侧栏截断
 MAX_CONV_TITLE_CHARS = 28
+DOCK_CONV_PREFIX = "[Dock]"
 # 依据: 实测侧栏历史较多时单次重命名约 10-12 秒，20 秒上限可避免预建槽位擦边超时
 RENAME_HELPER_TIMEOUT_SEC = 20.0
 # 侧栏编号取运行目录名生成的 4 位短号
@@ -1499,10 +1500,6 @@ def save_state(state_file: Path, state: dict):
     tmp.replace(state_file)
 
 
-HARD_RESERVE_GUARD_SEC = 20.0
-HARD_EXCLUDED_OUTCOMES = frozenset({"needs_attention", "mount_mismatch"})
-
-
 def load_pool() -> dict:
     pool_path = get_pool_file()
     if not pool_path.exists():
@@ -1529,18 +1526,6 @@ def get_reserve_sec() -> float:
     return float(RESERVE_SECONDS)
 
 
-def get_hard_reserve_guard_sec() -> float:
-    if get_reserve_sec() <= 0:
-        return 0.0
-    raw = os.environ.get("GEMINI_APP_RUN_HARD_RESERVE_SEC", "").strip()
-    if raw:
-        try:
-            return max(0.0, float(raw))
-        except ValueError:
-            pass
-    return float(HARD_RESERVE_GUARD_SEC)
-
-
 def next_slot_index(pool: dict, mount_dir: str) -> int:
     """为 mount_dir 返回最小未占用的正整数槽位号 (1, 2, 3...)。"""
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
@@ -1561,24 +1546,90 @@ def next_slot_index(pool: dict, mount_dir: str) -> int:
                     continue
             except (ValueError, TypeError):
                 pass
-        title = str(entry.get("conv_title") or "")
-        m = re.search(r"#(\d+)$", title.strip())
-        if m:
-            val = int(m.group(1))
-            if val > 0:
-                used.add(val)
+        for title_key in ("conv_title", "pending_conv_title"):
+            title = str(entry.get(title_key) or "")
+            m = re.search(r"#(\d+)$", title.strip())
+            if m:
+                val = int(m.group(1))
+                if val > 0:
+                    used.add(val)
+                    break
     idx = 1
     while idx in used:
         idx += 1
     return idx
 
 
-def build_pool_slot_title(mount_dir: str, slot_index: int, prefix: str = "[任务槽]") -> str:
-    clean_prefix = (prefix or "[任务槽]").strip() or "[任务槽]"
+def get_dock_conv_prefix() -> str:
+    raw = os.environ.get("GEMINI_APP_DOCK_PREFIX", "").strip()
+    return raw or DOCK_CONV_PREFIX
+
+
+def ensure_dock_prefix(title: str, prefix: str | None = None) -> str:
+    clean_title = " ".join(str(title or "").split()).strip()
+    if not clean_title:
+        return ""
+    clean_prefix = (get_dock_conv_prefix() if prefix is None else str(prefix).strip()) or DOCK_CONV_PREFIX
+    if clean_title.startswith(clean_prefix):
+        return clean_title[:MAX_CONV_TITLE_CHARS]
+    return f"{clean_prefix} {clean_title}"[:MAX_CONV_TITLE_CHARS]
+
+
+def build_dock_pool_title(mount_dir: str, slot_index: int | None = None, prefix: str | None = None) -> str:
+    clean_prefix = (get_dock_conv_prefix() if prefix is None else str(prefix).strip()) or DOCK_CONV_PREFIX
     name = Path(os.path.realpath(mount_dir)).name if mount_dir else "默认"
     if not name:
         name = "默认"
-    return f"{clean_prefix} {name} #{slot_index}"[:MAX_CONV_TITLE_CHARS]
+    if slot_index is not None:
+        try:
+            idx_val = int(slot_index)
+        except (ValueError, TypeError):
+            idx_val = 0
+        if idx_val > 0:
+            suffix = f" #{idx_val}"
+            max_name = MAX_CONV_TITLE_CHARS - len(clean_prefix) - 1 - len(suffix)
+            if max_name >= 1:
+                return f"{clean_prefix} {name[:max_name]}{suffix}"[:MAX_CONV_TITLE_CHARS]
+            return f"{clean_prefix}{suffix}"[:MAX_CONV_TITLE_CHARS]
+    return f"{clean_prefix} {name}"[:MAX_CONV_TITLE_CHARS]
+
+
+def build_dock_new_conv_title(
+    project_dir: Path,
+    brief_stem: str,
+    tag: str,
+    line_name: str = "",
+    prefix: str | None = None,
+) -> str:
+    clean_prefix = (get_dock_conv_prefix() if prefix is None else str(prefix).strip()) or DOCK_CONV_PREFIX
+    clean_tag = "".join(ch for ch in str(tag or "") if ch.isalnum())[-APP_TAG_LEN:] or "0000"
+    suffix = f"·#{clean_tag}"
+    clean_brief = " ".join(str(brief_stem or "").split()).strip() or "任务"
+    clean_line = " ".join(str(line_name or "").split()).strip()
+    if clean_line:
+        if clean_line.startswith(clean_prefix):
+            item_head = clean_line[len(clean_prefix):].strip()
+        else:
+            item_head = clean_line
+        if not item_head:
+            item_head = " ".join(str(project_dir.name or "").split()).strip() or "默认"
+    else:
+        item_head = " ".join(str(project_dir.name or "").split()).strip() or "默认"
+    # 保证 clean_prefix + 空格 + item_head + · + clean_brief + ·#tag 总长 <= MAX_CONV_TITLE_CHARS
+    rem = MAX_CONV_TITLE_CHARS - len(clean_prefix) - 1 - len(suffix) - 1
+    if rem <= 0:
+        return f"{clean_prefix}{suffix}"[:MAX_CONV_TITLE_CHARS]
+    if rem == 1:
+        return f"{clean_prefix} {item_head[:1]}{suffix}"[:MAX_CONV_TITLE_CHARS]
+    if len(item_head) + len(clean_brief) > rem:
+        head_cap = max(1, (rem * 2) // 3)
+        head_len = min(len(item_head), head_cap)
+        brief_len = min(len(clean_brief), max(1, rem - head_len))
+        # 若 brief 较短，把多余预算回补给 item_head
+        head_len = min(len(item_head), max(1, rem - brief_len))
+        item_head = item_head[:head_len]
+        clean_brief = clean_brief[:brief_len]
+    return f"{clean_prefix} {item_head}·{clean_brief}{suffix}"[:MAX_CONV_TITLE_CHARS]
 
 
 def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
@@ -1599,6 +1650,12 @@ def format_conv_title(line: str, brief_short: str, app_tag: str) -> str:
     return f"{clean_line}·{clean_brief}{suffix}"[:MAX_CONV_TITLE_CHARS]
 
 
+def _is_window_minimized_rename_error(err: str) -> bool:
+    text = str(err or "")
+    low = text.lower()
+    return ("最小化" in text) or ("隐藏" in text) or ("minimized" in low) or ("hidden" in low)
+
+
 def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool, str]:
     """调用 helper 给侧栏会话改名；失败只记警告、不抛异常、不影响派活。"""
     cid = (conv_id or "").strip()
@@ -1614,6 +1671,73 @@ def rename_conversation_best_effort(conv_id: str, conv_title: str) -> tuple[bool
     err = str(r_resp.get("error") or r_resp.get("message") or f"exit {r_code}")
     eprint(f"[gemini-app-run] 警告：重命名会话 {cid} 为「{title}」失败（code={r_code}：{err}），不影响任务继续。")
     return False, err
+
+
+def heal_pending_pool_renames(
+    current_cid: str = "",
+    skip_current_cid: bool = False,
+    last_rename_err: str = "",
+    max_others: int = 2,
+) -> int:
+    """在窗口非最小化时静默补改 conv_pool.json 中带有 rename_pending 的会话标题，永不阻断主任务。"""
+    if last_rename_err and _is_window_minimized_rename_error(last_rename_err):
+        return 0
+    healed = 0
+    try:
+        pool_peek = load_pool()
+        convs_peek = pool_peek.get("conversations") or {}
+        has_pending = any(
+            isinstance(e, dict)
+            and e.get("rename_pending")
+            and str(e.get("pending_conv_title") or "").strip()
+            and not (skip_current_cid and cid == current_cid)
+            for cid, e in convs_peek.items()
+        )
+        if not has_pending:
+            return 0
+        with fair_lock("heal-pending-rename", LOCK_PRIORITY_LOW, wait_sec=5.0) as locked:
+            if not locked:
+                return 0
+            pool = load_pool()
+            convs = pool.get("conversations") or {}
+            if current_cid and not skip_current_cid:
+                cur_entry = convs.get(current_cid)
+                if isinstance(cur_entry, dict) and cur_entry.get("rename_pending"):
+                    pending_title = str(cur_entry.get("pending_conv_title") or "").strip()
+                    if pending_title:
+                        ok, err = rename_conversation_best_effort(current_cid, pending_title)
+                        if ok:
+                            cur_entry["conv_title"] = pending_title
+                            cur_entry.pop("rename_pending", None)
+                            cur_entry.pop("pending_conv_title", None)
+                            save_pool(pool)
+                            healed += 1
+                        elif _is_window_minimized_rename_error(err):
+                            return healed
+            others_tried = 0
+            for cid, entry in list(convs.items()):
+                if others_tried >= max_others:
+                    break
+                if cid == current_cid:
+                    continue
+                if not isinstance(entry, dict) or not entry.get("rename_pending"):
+                    continue
+                pending_title = str(entry.get("pending_conv_title") or "").strip()
+                if not pending_title:
+                    continue
+                others_tried += 1
+                ok, err = rename_conversation_best_effort(cid, pending_title)
+                if ok:
+                    entry["conv_title"] = pending_title
+                    entry.pop("rename_pending", None)
+                    entry.pop("pending_conv_title", None)
+                    save_pool(pool)
+                    healed += 1
+                elif _is_window_minimized_rename_error(err):
+                    break
+    except Exception as exc:
+        eprint(f"[gemini-app-run] 警告：自动补改待重命名会话异常（忽略）：{exc}")
+    return healed
 
 
 def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -> int:
@@ -1639,7 +1763,7 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
         mount_key = os.path.realpath(mount_raw) if mount_raw else ""
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
-        healthy = last_outcome not in HARD_EXCLUDED_OUTCOMES
+        healthy = (last_done is not False) and (last_outcome in ("", "done"))
         by_mount.setdefault(mount_key, []).append((
             0 if healthy else 1,
             -float(entry.get("last_used_ts") or 0.0),
@@ -1708,97 +1832,14 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
     }
 
 
-def _latest_task_needs_attention_conv_ids() -> set[str]:
-    """扫描 TASKS_DIR，找出最近一次任务记录仍处于 needs_attention 的会话 ID。"""
-    latest: dict[str, tuple[float, str]] = {}
-    if not TASKS_DIR.is_dir():
-        return set()
-    for sf in TASKS_DIR.glob("*.json"):
-        try:
-            st = json.loads(sf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        cid = str(st.get("conv_id") or "")
-        if not cid:
-            continue
-        ts = float(st.get("started_ts") or 0.0)
-        prev = latest.get(cid)
-        if prev is None or ts >= prev[0]:
-            latest[cid] = (ts, str(st.get("app_state") or ""))
-    return {cid for cid, (_ts, app_state) in latest.items() if app_state == "needs_attention"}
-
-
-def _is_in_hard_reserve_guard(entry: dict, now: float, reserve_sec: float, hard_guard_sec: float) -> bool:
-    if reserve_sec <= 0 or hard_guard_sec <= 0:
-        return False
-    try:
-        reserved_until = float(entry.get("reserved_until") or 0.0)
-        last_used_ts = float(entry.get("last_used_ts") or 0.0)
-    except (ValueError, TypeError):
-        return False
-    return (
-        reserved_until > now
-        and last_used_ts > 0
-        and (now - last_used_ts) < min(hard_guard_sec, reserve_sec)
-    )
-
-
-def has_registered_slot_for_mount(pool: dict, mount_dir: str) -> bool:
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
-    if not mount_canon:
-        return False
-    for entry in (pool.get("conversations") or {}).values():
-        if not isinstance(entry, dict):
-            continue
-        emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
-        if emount == mount_canon:
-            return True
-    return False
-
-
-def has_waitable_fixed_slot_for_mount(
-    pool: dict,
-    mount_dir: str,
-    excluded_cids: set[str] | None = None,
-) -> bool:
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
-    if not mount_canon:
-        return False
-    excl = excluded_cids or set()
-    now = time.time()
-    reserve_sec = get_reserve_sec()
-    hard_guard_sec = get_hard_reserve_guard_sec()
-    for cid, entry in (pool.get("conversations") or {}).items():
-        if not isinstance(entry, dict) or cid in excl:
-            continue
-        emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
-        if emount != mount_canon:
-            continue
-        last_outcome = str(entry.get("last_outcome") or "")
-        if last_outcome in HARD_EXCLUDED_OUTCOMES:
-            continue
-        status = entry.get("status", "idle")
-        bpid = int(entry.get("busy_pid") or 0)
-        if status == "busy" and pid_alive(bpid):
-            return True
-        if _is_in_hard_reserve_guard(entry, now, reserve_sec, hard_guard_sec):
-            return True
-    return False
-
-
 def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
-    - preferred（两档软保留排序）：
-      - Tier 1（已过保留期 reserved_until <= now）：(0, turns, last_used_ts, cid)
-      - Tier 2（软保留期内但已过 20s 硬保护窗）：(1, last_used_ts, turns, cid)
-    - excluded：活跃 busy、HARD_EXCLUDED_OUTCOMES(needs_attention/mount_mismatch)、
-      last_done is None 且 unfinished_convs 标为 needs_attention、20s 硬保护窗内、或其他 mount_dir。
+    - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
+    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
     """
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
-    needs_attention_convs = _latest_task_needs_attention_conv_ids()
+    unfinished_convs = _latest_task_unfinished_conv_ids()
     now = time.time()
-    reserve_sec = get_reserve_sec()
-    hard_guard_sec = get_hard_reserve_guard_sec()
     preferred = []
     excluded = []
     convs = pool.get("conversations", {})
@@ -1811,33 +1852,24 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
         if status == "busy" and pid_alive(bpid):
             excluded.append(cid)
             continue
+        try:
+            reserved_until = float(entry.get("reserved_until") or 0.0)
+        except (ValueError, TypeError):
+            reserved_until = 0.0
+        if reserved_until > now:
+            excluded.append(cid)
+            continue
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
-        if last_outcome in HARD_EXCLUDED_OUTCOMES or (last_done is None and cid in needs_attention_convs):
-            excluded.append(cid)
-            continue
-        if emount and mount_canon and emount != mount_canon:
-            excluded.append(cid)
-            continue
-        if _is_in_hard_reserve_guard(entry, now, reserve_sec, hard_guard_sec):
+        if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
             excluded.append(cid)
             continue
         if mount_canon and emount == mount_canon:
-            try:
-                reserved_until = float(entry.get("reserved_until") or 0.0)
-            except (ValueError, TypeError):
-                reserved_until = 0.0
-            try:
-                last_used_ts = float(entry.get("last_used_ts") or 0.0)
-            except (ValueError, TypeError):
-                last_used_ts = 0.0
-            turns = int(entry.get("turns") or 0)
-            if reserved_until <= now:
-                preferred.append((0, turns, last_used_ts, cid))
-            else:
-                preferred.append((1, last_used_ts, turns, cid))
-    preferred.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-    return [x[3] for x in preferred], sorted(set(excluded))
+            preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
+        elif emount and mount_canon and emount != mount_canon:
+            excluded.append(cid)
+    preferred.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[2] for x in preferred], sorted(set(excluded))
 
 
 def filter_preferred_convs_live(
@@ -1877,10 +1909,7 @@ def filter_preferred_convs_live(
                 and "未能读取" not in str(chk_data.get("message") or "")
             ):
                 excluded_set.add(cid)
-                if cid in convs:
-                    del convs[cid]
-                    pool_dirty = True
-                eprint(f"[gemini-app-run] 自动摘除僵尸槽位 {cid}：侧边栏未找到该会话。")
+                eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
                 continue
             if chk_data.get("conv_found"):
                 if chk_data.get("needs_attention"):
@@ -1941,34 +1970,22 @@ def dispatch_new_conversation_locked(
     allow_open_panel: bool,
     conv_title: str = "",
     app_tag: str = "",
-    allow_folder_menu: bool = False,
+    brief_stem: str = "",
 ) -> tuple[int, dict, str]:
-    """在 dispatch.lock 保护下重派：允许 allow_folder_menu 时改开新对话；否则仅尝试其他空闲固定槽位，绝不建野会话。"""
+    """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
     ensure_state_dirs()
     new_cid = ""
     with fair_lock("dispatch-new", LOCK_PRIORITY_LOW):
         pool = load_pool()
         if reap_dead_pool_leases(pool):
             save_pool(pool)
+        all_excluded = sorted(set(pool.get("conversations", {}).keys()) | set(extra_excluded))
         helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
         if mount_dir:
             helper_args += ["--mount-dir", mount_dir]
-        if allow_folder_menu:
-            all_excluded = sorted(set(pool.get("conversations", {}).keys()) | set(extra_excluded))
-            for cid in all_excluded:
-                helper_args += ["--exclude-conv", cid]
-            helper_args.append("--allow-folder-menu")
-        else:
-            pref_convs, excl_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
-            pref_convs = [c for c in pref_convs if c not in extra_excluded]
-            if not pref_convs:
-                return 13, {"ok": False, "code": 13, "error": "无可用空闲固定槽位可重派（已禁止未授权新建野会话）"}, ""
-            all_excluded = sorted(set(excl_convs) | set(extra_excluded))
-            for cid in pref_convs:
-                helper_args += ["--preferred-conv", cid]
-            for cid in all_excluded:
-                helper_args += ["--exclude-conv", cid]
-            helper_args.append("--no-extra-scan")
+        for cid in all_excluded:
+            helper_args += ["--exclude-conv", cid]
+        helper_args.append("--allow-folder-menu")
         if allow_open_panel:
             helper_args.append("--allow-open-panel")
         code, resp = run_helper_json(helper_args)
@@ -1979,7 +1996,12 @@ def dispatch_new_conversation_locked(
                 convs = pool.setdefault("conversations", {})
                 prev_entry = convs.get(new_cid) or {}
                 prev_turns = int(prev_entry.get("turns") or 0)
-                new_entry = {
+                target_title = (
+                    ensure_dock_prefix(conv_title)
+                    if conv_title
+                    else build_dock_new_conv_title(project_dir, brief_stem or "任务", app_tag or task_id[-APP_TAG_LEN:])
+                )
+                convs[new_cid] = {
                     "mount_dir": actual_mount_now,
                     "status": "busy",
                     "busy_pid": my_pid,
@@ -1989,17 +2011,21 @@ def dispatch_new_conversation_locked(
                     "last_done": False,
                     "last_outcome": "running",
                 }
-                kept_title = str(prev_entry.get("conv_title") or "") if not allow_folder_menu else (conv_title or str(prev_entry.get("conv_title") or ""))
-                if kept_title:
-                    new_entry["conv_title"] = kept_title
-                if prev_entry.get("slot_index") is not None:
-                    new_entry["slot_index"] = prev_entry["slot_index"]
+                if prev_entry.get("conv_title"):
+                    convs[new_cid]["conv_title"] = str(prev_entry.get("conv_title"))
                 if app_tag:
-                    new_entry["app_tag"] = app_tag
-                convs[new_cid] = new_entry
+                    convs[new_cid]["app_tag"] = app_tag
                 save_pool(pool)
-                if allow_folder_menu and conv_title:
-                    rename_conversation_best_effort(new_cid, conv_title)
+                if target_title:
+                    r_ok, _r_err = rename_conversation_best_effort(new_cid, target_title)
+                    if r_ok:
+                        convs[new_cid]["conv_title"] = target_title
+                        convs[new_cid].pop("rename_pending", None)
+                        convs[new_cid].pop("pending_conv_title", None)
+                    else:
+                        convs[new_cid]["rename_pending"] = True
+                        convs[new_cid]["pending_conv_title"] = target_title
+                    save_pool(pool)
     return code, resp, new_cid
 
 
@@ -2491,27 +2517,36 @@ def cmd_prepare_pool(args) -> int:
                 slot_idle_ready = data.get("slot_idle_ready")
                 if cid and slot_idle_ready is False:
                     slot_idle_ready = wait_prepared_slot_idle(cid, max_wait_sec=15.0)
-                slot_prefix = (getattr(args, "slot_prefix", None) or "[任务槽]").strip() or "[任务槽]"
+                rename_note = ""
                 if cid:
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
-                    slot_index = next_slot_index(pool, mount_dir)
-                    slot_title = build_pool_slot_title(mount_dir, slot_index, slot_prefix)
-                    rename_conversation_best_effort(cid, slot_title)
-                    pool.setdefault("conversations", {})[cid] = {
+                    slot_idx = next_slot_index(pool, mount_dir)
+                    slot_title = build_dock_pool_title(mount_dir, slot_idx)
+                    entry = {
                         "mount_dir": os.path.realpath(mount_dir),
                         "status": "idle",
                         "busy_pid": 0,
                         "task_id": "",
                         "turns": 0,
                         "last_used_ts": time.time(),
-                        "conv_title": slot_title,
-                        "slot_index": slot_index,
+                        "slot_index": slot_idx,
                     }
+                    pool.setdefault("conversations", {})[cid] = entry
+                    save_pool(pool)
+                    rename_ok, _rename_err = rename_conversation_best_effort(cid, slot_title)
+                    if rename_ok:
+                        entry["conv_title"] = slot_title
+                        entry.pop("rename_pending", None)
+                        entry.pop("pending_conv_title", None)
+                    else:
+                        entry["rename_pending"] = True
+                        entry["pending_conv_title"] = slot_title
+                        rename_note = "（重命名失败，待窗口非最小化时自动补改）"
                     save_pool(pool)
                 created += 1
                 suffix = "" if slot_idle_ready is not False else "（提示：初始化回复稍慢，建议稍等几秒再派活）"
-                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}")
+                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{suffix}{rename_note}")
             else:
                 diag = extract_ax_lock_diagnostics(data)
                 diag_note = f" [{format_ax_lock_diagnostics(diag)}]" if diag else ""
@@ -2641,11 +2676,18 @@ def cmd_run(args) -> int:
     base_timeout_sec = args.timeout * 60.0
     line_name = (getattr(args, "line", None) or "").strip()
     app_tag = (getattr(args, "app_tag", None) or "").strip()
-    conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
-    if not conv_title and line_name:
-        conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
+    raw_conv_title = (getattr(args, "conv_title", None) or "").strip()
+    if raw_conv_title:
+        conv_title = ensure_dock_prefix(raw_conv_title)
+    elif line_name:
+        conv_title = build_dock_new_conv_title(
+            project_dir, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:], line_name=line_name
+        )
+    else:
+        conv_title = ""
     rename_ok = False
     rename_err = ""
+    rename_attempted_cid = ""
     state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
     state = {
         "line": line_name,
@@ -2808,16 +2850,31 @@ def cmd_run(args) -> int:
                                 "last_done": False,
                                 "last_outcome": "running",
                             }
-                            eff_title = conv_title or str(prev_entry.get("conv_title") or "")
+                            prev_title = str(prev_entry.get("conv_title") or "")
+                            if prev_title:
+                                convs[target_conv_id]["conv_title"] = prev_title
+                            if prev_entry.get("slot_index") is not None:
+                                convs[target_conv_id]["slot_index"] = prev_entry.get("slot_index")
+                            if prev_entry.get("rename_pending"):
+                                convs[target_conv_id]["rename_pending"] = True
+                            if prev_entry.get("pending_conv_title"):
+                                convs[target_conv_id]["pending_conv_title"] = str(prev_entry.get("pending_conv_title"))
                             eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
-                            if eff_title:
-                                convs[target_conv_id]["conv_title"] = eff_title
                             if eff_tag:
                                 convs[target_conv_id]["app_tag"] = eff_tag
                             save_pool(pool)
                             leased_conv_id = target_conv_id
                             if conv_title:
+                                rename_attempted_cid = target_conv_id
                                 rename_ok, rename_err = rename_conversation_best_effort(target_conv_id, conv_title)
+                                if rename_ok:
+                                    convs[target_conv_id]["conv_title"] = conv_title
+                                    convs[target_conv_id].pop("rename_pending", None)
+                                    convs[target_conv_id].pop("pending_conv_title", None)
+                                else:
+                                    convs[target_conv_id]["rename_pending"] = True
+                                    convs[target_conv_id]["pending_conv_title"] = conv_title
+                                save_pool(pool)
                         else:
                             if c_resp.get("timeout"):
                                 code = 13
@@ -2906,11 +2963,7 @@ def cmd_run(args) -> int:
                             and "未能读取" not in str(chk_data.get("message") or "")
                         ):
                             prechecked_bad.add(cid)
-                            p_now = load_pool()
-                            if cid in p_now.get("conversations", {}):
-                                del p_now["conversations"][cid]
-                                save_pool(p_now)
-                            eprint(f"[gemini-app-run] 自动摘除僵尸槽位 {cid}：侧边栏未找到该会话。")
+                            eprint(f"[gemini-app-run] 跳过候选复用会话 {cid}：侧边栏未找到该会话。")
                         elif chk_code == 0 and chk_data.get("ok") and chk_data.get("conv_found"):
                             if chk_data.get("needs_attention"):
                                 prechecked_bad.add(cid)
@@ -2957,31 +3010,10 @@ def cmd_run(args) -> int:
                     preferred_convs = [c for c in preferred_convs if c not in excluded_set]
                     excluded_convs = sorted(excluded_set)
 
-                target_mount_key = mount_dir or str(project_dir)
-                has_registered_slot = has_registered_slot_for_mount(pool, target_mount_key)
-                no_extra_scan = (not allow_folder_menu) and (not force_new_conv) and has_registered_slot
-                redispatch_limit = MAX_REDISPATCH_NEW_CONV if allow_folder_menu else max(MAX_REDISPATCH_NEW_CONV, 2)
                 rem_dispatch = dispatch_deadline_ts - time.time()
                 if rem_dispatch <= 0:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
-                elif (not allow_folder_menu) and (not force_new_conv) and has_registered_slot and (not preferred_convs):
-                    if has_waitable_fixed_slot_for_mount(pool, target_mount_key, local_excluded_convs):
-                        code = 13
-                        resp = {
-                            "ok": False,
-                            "code": 13,
-                            "pool_all_busy": True,
-                            "error": "固定槽位全部忙碌或处于保护窗口，等待空闲槽位",
-                        }
-                    else:
-                        code = 14
-                        resp = {
-                            "ok": False,
-                            "code": 14,
-                            "dispatch_mode": "no_fixed_slot",
-                            "error": "目标目录无可用固定槽位（已排除或全部不可用）",
-                        }
                 else:
                     helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
                     if mount_dir:
@@ -2992,8 +3024,6 @@ def cmd_run(args) -> int:
                         helper_args += ["--preferred-conv", cid]
                     for cid in excluded_convs:
                         helper_args += ["--exclude-conv", cid]
-                    if no_extra_scan:
-                        helper_args.append("--no-extra-scan")
                     if allow_folder_menu or force_new_conv:
                         helper_args.append("--allow-folder-menu")
                     if allow_open_panel:
@@ -3011,12 +3041,18 @@ def cmd_run(args) -> int:
                                 eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
+                        resp_dispatch_mode = str(resp.get("dispatch_mode") or "reuse")
                         if cid:
+                            target_title = conv_title
+                            if not target_title and resp_dispatch_mode != "reuse":
+                                target_title = build_dock_new_conv_title(
+                                    project_dir, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:]
+                                )
+                                conv_title = target_title
                             convs = pool.setdefault("conversations", {})
                             prev_entry = convs.get(cid) or {}
                             prev_turns = int(prev_entry.get("turns") or 0)
-                            is_reuse = resp.get("dispatch_mode", "reuse") == "reuse"
-                            new_entry = {
+                            convs[cid] = {
                                 "mount_dir": actual_mount_now,
                                 "status": "busy",
                                 "busy_pid": my_pid,
@@ -3026,19 +3062,32 @@ def cmd_run(args) -> int:
                                 "last_done": False,
                                 "last_outcome": "running",
                             }
-                            kept_title = str(prev_entry.get("conv_title") or "") if is_reuse else (conv_title or str(prev_entry.get("conv_title") or ""))
-                            if kept_title:
-                                new_entry["conv_title"] = kept_title
+                            prev_title = str(prev_entry.get("conv_title") or "")
+                            if prev_title:
+                                convs[cid]["conv_title"] = prev_title
                             if prev_entry.get("slot_index") is not None:
-                                new_entry["slot_index"] = prev_entry["slot_index"]
-                            if app_tag:
-                                new_entry["app_tag"] = app_tag
-                            convs[cid] = new_entry
+                                convs[cid]["slot_index"] = prev_entry.get("slot_index")
+                            if prev_entry.get("rename_pending"):
+                                convs[cid]["rename_pending"] = True
+                            if prev_entry.get("pending_conv_title"):
+                                convs[cid]["pending_conv_title"] = str(prev_entry.get("pending_conv_title"))
+                            eff_tag = app_tag or str(prev_entry.get("app_tag") or "")
+                            if eff_tag:
+                                convs[cid]["app_tag"] = eff_tag
                             save_pool(pool)
                             leased_conv_id = cid
-                            if not is_reuse and conv_title:
-                                rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
-                    elif code == 14 and resp.get("dispatch_mode", "reuse") not in ("new_menu", "no_fixed_slot") and not is_maybe_sent(resp) and redispatch_count < redispatch_limit:
+                            if target_title:
+                                rename_attempted_cid = cid
+                                rename_ok, rename_err = rename_conversation_best_effort(cid, target_title)
+                                if rename_ok:
+                                    convs[cid]["conv_title"] = target_title
+                                    convs[cid].pop("rename_pending", None)
+                                    convs[cid].pop("pending_conv_title", None)
+                                else:
+                                    convs[cid]["rename_pending"] = True
+                                    convs[cid]["pending_conv_title"] = target_title
+                                save_pool(pool)
+                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                         bad_cid = resp.get("conv_id") or ""
                         if bad_cid:
                             local_excluded_convs.add(bad_cid)
@@ -3069,23 +3118,13 @@ def cmd_run(args) -> int:
                 if not resp.get("error"):
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 break
-            redispatch_limit = MAX_REDISPATCH_NEW_CONV if allow_folder_menu else max(MAX_REDISPATCH_NEW_CONV, 2)
-            if code == 14 and resp.get("dispatch_mode", "reuse") not in ("new_menu", "no_fixed_slot") and not is_maybe_sent(resp) and redispatch_count < redispatch_limit:
+            if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
                 redispatch_count += 1
-                if allow_folder_menu:
-                    force_new_conv = True
-                    eprint(
-                        f"[gemini-app-run] 警告：任务 {task_id} 派发发送失败（退出码 14），"
-                        f"改开新对话重派（第 {redispatch_count}/{redispatch_limit} 次）。"
-                    )
-                else:
-                    bad_cid = resp.get("conv_id") or ""
-                    if bad_cid:
-                        local_excluded_convs.add(bad_cid)
-                    eprint(
-                        f"[gemini-app-run] 警告：任务 {task_id} 派发发送失败（退出码 14），"
-                        f"换用其他固定槽位重派（第 {redispatch_count}/{redispatch_limit} 次）。"
-                    )
+                force_new_conv = True
+                eprint(
+                    f"[gemini-app-run] 警告：任务 {task_id} 派发发送失败（退出码 14），"
+                    f"改开新对话重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
+                )
                 continue
             if code == 13 and resp.get("pool_all_busy") and time.time() < dispatch_deadline_ts:
                 if get_gemini_app_pids():
@@ -3188,6 +3227,12 @@ def cmd_run(args) -> int:
     if restore_sec is not None:
         state["restore_sec"] = restore_sec
     save_state(state_file, state)
+    cur_cid_for_heal = leased_conv_id or resp.get("conv_id") or ""
+    heal_pending_pool_renames(
+        current_cid=cur_cid_for_heal,
+        skip_current_cid=bool(rename_attempted_cid and rename_attempted_cid == cur_cid_for_heal),
+        last_rename_err=rename_err if (rename_attempted_cid and not rename_ok) else "",
+    )
 
     skip_note = "，已后台跳过备份上限提示" if backup_skipped else ""
     conv_note = f"，会话={leased_conv_id}" if leased_conv_id else ""
@@ -3601,7 +3646,7 @@ def cmd_run(args) -> int:
                                             allow_open_panel,
                                             conv_title=conv_title,
                                             app_tag=app_tag,
-                                            allow_folder_menu=allow_folder_menu,
+                                            brief_stem=brief_src.stem,
                                         )
                                         if r_code == 0 and r_resp.get("ok"):
                                             leased_conv_id = new_cid
@@ -3738,7 +3783,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
-    p.add_argument("--slot-prefix", default="[任务槽]", help="配合 prepare-pool 使用，固定槽位侧栏标题前缀（默认 [任务槽]）")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")

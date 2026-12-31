@@ -944,18 +944,7 @@ function run(argv) {
 
     def test_dispatch_lock_serializes_concurrent_dispatches(self):
         """多进程并发派发时 dispatch.lock 严格串行化 UI 派发阶段（时间区间不交叠）。"""
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        mount = str(self.parent_a.resolve())
-        (self.state_dir / "conv_pool.json").write_text(json.dumps({
-            "conversations": {
-                f"sidebar.conversation.c_lock{i}": {
-                    "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 0, "last_used_ts": 100.0 + i, "last_done": True, "last_outcome": "done",
-                }
-                for i in range(1, 4)
-            }
-        }, ensure_ascii=False), encoding="utf-8")
-        env = self._base_env(connected=[self.parent_a], extra={"FAKE_DISPATCH_DELAY": "0.35", "GEMINI_APP_RUN_RESERVE_SEC": "0"})
+        env = self._base_env(connected=[self.parent_a], extra={"FAKE_DISPATCH_DELAY": "0.35"})
         procs = [
             subprocess.Popen(
                 [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
@@ -972,7 +961,7 @@ function run(argv) {
                 if pr.poll() is None:
                     pr.kill()
 
-        logs = sorted([r for r in self._read_logs() if r.get("cmd") == "dispatch"], key=lambda r: r["t0"])
+        logs = sorted(self._read_logs(), key=lambda r: r["t0"])
         self.assertEqual(len(logs), 3)
         for i in range(1, len(logs)):
             self.assertGreaterEqual(
@@ -1290,7 +1279,7 @@ function run(argv) {
             for pr in procs:
                 if pr.poll() is None:
                     pr.kill()
-        logs = sorted(self._read_logs(), key=lambda r: r["t0"])
+        logs = sorted([r for r in self._read_logs() if "t0" in r], key=lambda r: r["t0"])
         self.assertEqual(len(logs), 2)
         self.assertGreaterEqual(logs[1]["t0"], logs[0]["t1"] - 0.02, f"并发建槽未串行：{logs}")
         pool3 = json.loads(pool_file.read_text(encoding="utf-8"))
@@ -1845,7 +1834,7 @@ function run(argv) {
             "conversations": {
                 "sidebar.conversation.c_unfinished": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
-                    "turns": 0, "last_used_ts": 100.0, "last_done": False, "last_outcome": "mount_mismatch",
+                    "turns": 0, "last_used_ts": 100.0, "last_done": False, "last_outcome": "timeout",
                 },
                 "sidebar.conversation.c_attn": {
                     "mount_dir": mount, "status": "idle", "busy_pid": 0, "task_id": "",
@@ -1921,7 +1910,7 @@ function run(argv) {
             },
         )
         proc = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--allow-folder-menu", "--timeout", "5", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2"],
             env=env,
             capture_output=True,
             text=True,
@@ -1975,7 +1964,7 @@ function run(argv) {
         )
         t0 = time.time()
         proc = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--allow-folder-menu", "--timeout", "5", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2"],
             env=env,
             capture_output=True,
             text=True,
@@ -2016,7 +2005,7 @@ function run(argv) {
         )
         t0 = time.time()
         proc = subprocess.run(
-            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--allow-folder-menu", "--timeout", "5", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "5", "--poll", "0.2"],
             env=env,
             capture_output=True,
             text=True,
@@ -2472,14 +2461,20 @@ function run(argv) {
             env=env1, capture_output=True, text=True,
         )
         self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
-        # 固定槽位策略：普通复用派发（dispatch_mode=reuse）不自动改名，保留原槽位标题
+        expected1 = f"[Dock] {title1}"[:28]
         rename_logs = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
-        self.assertEqual(len(rename_logs), 0, rename_logs)
+        self.assertEqual(len(rename_logs), 1, rename_logs)
+        self.assertEqual(rename_logs[0]["conv_id"], cid)
+        self.assertEqual(rename_logs[0]["title"], expected1)
+        self.assertLessEqual(len(rename_logs[0]["title"]), 28)
         st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertTrue(st.get("rename_ok"), st)
+        self.assertEqual(st.get("conv_title"), expected1)
         self.assertEqual(st.get("app_tag"), "a1b2")
 
-        # 复用同一对话派第二件时同样不改名
+        # 复用同一对话派第二件时同样改成新名字
         title2 = "AI-Harness·第二件复用·#c3d4"
+        expected2 = f"[Dock] {title2}"[:28]
         p2 = subprocess.run(
             [
                 str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
@@ -2490,23 +2485,25 @@ function run(argv) {
         )
         self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
         rename_logs2 = [r for r in self._read_logs() if r["cmd"] == "rename-conv"]
-        self.assertEqual(len(rename_logs2), 0, rename_logs2)
+        self.assertEqual(len(rename_logs2), 2, rename_logs2)
+        self.assertEqual(rename_logs2[1]["conv_id"], cid)
+        self.assertEqual(rename_logs2[1]["title"], expected2)
         pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        self.assertEqual(pool["conversations"][cid]["conv_title"], expected2)
         self.assertEqual(pool["conversations"][cid]["app_tag"], "c3d4")
 
     def test_rename_conv_failure_warns_without_failing_task(self):
-        """显式建槽(allow-folder-menu)后 rename-conv 失败时只记警告与 rename_error，不影响派活与结果产出。"""
+        """rename-conv 失败时只记警告与 rename_error，不影响派活与结果产出。"""
         cid = "sidebar.conversation.c_ren_fail"
         title = "AI-Harness·改名失败·#e5f6"
         env = self._base_env(
             connected=[self.parent_a],
-            extra={"FAKE_CONV_ID": cid, "FAKE_RENAME_FAIL": "1", "FAKE_SIMULATE_NEW_MENU": "1"},
+            extra={"FAKE_CONV_ID": cid, "FAKE_RENAME_FAIL": "1"},
         )
         p = subprocess.run(
             [
                 str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
                 "--line", "AI-Harness", "--app-tag", "e5f6", "--conv-title", title,
-                "--allow-folder-menu",
                 "--timeout", "1", "--poll", "0.2",
             ],
             env=env, capture_output=True, text=True,
@@ -4323,203 +4320,289 @@ function run(argv) {
         self.assertIn("display_asleep: failure.snapshot.displayAsleep", cs_block)
 
 
+import argparse
+import contextlib
+import io
+import unittest.mock
 
 
-class TestFixedPoolSlots(unittest.TestCase):
-    def setUp(self):
-        import importlib.machinery, importlib.util
-        loader = importlib.machinery.SourceFileLoader("gemini_app_run_mod", str(CLI_BIN))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
+class TestDockPrefixAndPendingRename(unittest.TestCase):
+    """方案 A：统一 [Dock] 前缀、不写假标题与 rename_pending 自愈单元测试。"""
+
+    def _load_mod(self):
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_dock_test", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader("gemini_app_run_dock_test", loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
-        self.mod = mod
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="gapp-fixed-pool-"))
-        self.mount_a = self.tmpdir / "Projects"
-        self.mount_a.mkdir(parents=True, exist_ok=True)
-        self.child_a = self.mount_a / "app1"
-        self.child_a.mkdir(parents=True, exist_ok=True)
-        self.orig_pool_file = self.mod.POOL_FILE
-        self.orig_state_dir = self.mod.STATE_DIR
-        self.mod.STATE_DIR = self.tmpdir / "state"
-        self.mod.POOL_FILE = self.mod.STATE_DIR / "conv_pool.json"
-        self.orig_tasks_dir = self.mod.TASKS_DIR
-        self.mod.TASKS_DIR = self.mod.STATE_DIR / "tasks"
+        return mod
 
-    def tearDown(self):
-        self.mod.POOL_FILE = self.orig_pool_file
-        self.mod.STATE_DIR = self.orig_state_dir
-        self.mod.TASKS_DIR = self.orig_tasks_dir
-        import shutil; shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _setup_temp_mod(self, tmpdir: Path):
+        mod = self._load_mod()
+        state_dir = tmpdir / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        mod.STATE_DIR = state_dir
+        mod.TASKS_DIR = state_dir / "tasks"
+        mod.LOCK_FILE = state_dir / "dispatch.lock"
+        mod.LOCK_QUEUE_DIR = state_dir / "lock_queue"
+        mod.LOCK_HOLD_LOG_FILE = state_dir / "lock_hold.jsonl"
+        mod.HELPER_METRICS_FILE = state_dir / "helper_metrics.jsonl"
+        mod.APP_HEALTH_STATE_FILE = state_dir / "app_health.json"
+        mod.POOL_FILE = state_dir / "conv_pool.json"
+        return mod, state_dir
 
-    def test_prompt_contains_sync_execution_guard_and_continue_recovery_note(self):
-        for m in (str(self.child_a), str(self.mount_a)):
-            p_new = self.mod.build_prompt(self.child_a, m, "t1")
-            p_cont = self.mod.build_continue_prompt(self.child_a, m, "t1")
-            p_fup = self.mod.build_followup_prompt(self.child_a, m, "t1")
-            self.assertIn(self.mod.SYNC_EXECUTION_GUARD, p_new)
-            self.assertIn(self.mod.SYNC_EXECUTION_GUARD, p_cont)
-            self.assertIn(self.mod.CONTINUE_RECOVERY_NOTE, p_cont)
-            self.assertIn(self.mod.SYNC_EXECUTION_GUARD, p_fup)
+    def test_dock_prefix_helpers_and_env_override(self):
+        """ensure_dock_prefix / build_dock_pool_title / build_dock_new_conv_title 不叠前缀、<=28 字且保 #tag。"""
+        import unittest.mock
+        mod = self._load_mod()
+        # ensure_dock_prefix
+        self.assertEqual(mod.ensure_dock_prefix(""), "")
+        self.assertEqual(mod.ensure_dock_prefix("   "), "")
+        self.assertEqual(mod.ensure_dock_prefix("Projects #1"), "[Dock] Projects #1")
+        self.assertEqual(mod.ensure_dock_prefix("[Dock] Projects #1"), "[Dock] Projects #1")
+        long_t = mod.ensure_dock_prefix("A" * 50)
+        self.assertTrue(long_t.startswith("[Dock] "))
+        self.assertLessEqual(len(long_t), mod.MAX_CONV_TITLE_CHARS)
 
-    def test_persistent_pool_file_path_resolution(self):
-        # Monkeypatched POOL_FILE takes precedence
-        self.assertEqual(self.mod.get_pool_file(), self.mod.POOL_FILE)
-        # Restore default POOL_FILE to test env override and production default
-        self.mod.POOL_FILE = self.mod._DEFAULT_POOL_FILE
-        old_env = os.environ.get("GEMINI_APP_RUN_STATE_DIR")
-        try:
-            os.environ["GEMINI_APP_RUN_STATE_DIR"] = str(self.tmpdir / "custom_state")
-            self.assertEqual(self.mod.get_pool_file(), self.mod.STATE_DIR / "conv_pool.json")
-            os.environ.pop("GEMINI_APP_RUN_STATE_DIR", None)
-            self.assertEqual(
-                self.mod.get_pool_file(),
-                Path.home() / ".local" / "state" / "geminidock" / "conv_pool.json",
-            )
-        finally:
-            if old_env is not None:
-                os.environ["GEMINI_APP_RUN_STATE_DIR"] = old_env
-            else:
-                os.environ.pop("GEMINI_APP_RUN_STATE_DIR", None)
+        # 环境变量覆盖前缀，空值回退 [Dock]
+        with unittest.mock.patch.dict(os.environ, {"GEMINI_APP_DOCK_PREFIX": "[GD]"}):
+            self.assertEqual(mod.get_dock_conv_prefix(), "[GD]")
+            self.assertEqual(mod.ensure_dock_prefix("foo"), "[GD] foo")
+            self.assertEqual(mod.ensure_dock_prefix("[GD] foo"), "[GD] foo")
+        with unittest.mock.patch.dict(os.environ, {"GEMINI_APP_DOCK_PREFIX": "   "}):
+            self.assertEqual(mod.get_dock_conv_prefix(), "[Dock]")
 
-    def test_next_slot_index_and_build_pool_slot_title(self):
-        m = str(self.mount_a.resolve())
-        pool = {
-            "conversations": {
-                "c1": {"mount_dir": m, "slot_index": 1, "conv_title": "[任务槽] Projects #1"},
-                "c3": {"mount_dir": m, "conv_title": "[任务槽] Projects #3"},
-            }
-        }
-        self.assertEqual(self.mod.next_slot_index(pool, m), 2)
-        title = self.mod.build_pool_slot_title(m, 2)
-        self.assertEqual(title, "[任务槽] Projects #2")
-        self.assertLessEqual(len(title), self.mod.MAX_CONV_TITLE_CHARS)
+        # build_dock_pool_title
+        t_slot = mod.build_dock_pool_title("/tmp/Projects", 1)
+        self.assertEqual(t_slot, "[Dock] Projects #1")
+        self.assertLessEqual(len(t_slot), mod.MAX_CONV_TITLE_CHARS)
+        t_no_idx = mod.build_dock_pool_title("/tmp/Projects", None)
+        self.assertEqual(t_no_idx, "[Dock] Projects")
+        t_long_dir = mod.build_dock_pool_title("/tmp/" + "x" * 40, 2)
+        self.assertTrue(t_long_dir.startswith("[Dock] "))
+        self.assertTrue(t_long_dir.endswith(" #2"))
+        self.assertLessEqual(len(t_long_dir), mod.MAX_CONV_TITLE_CHARS)
 
-    def test_soft_reserve_two_tier_sorting_and_hard_guard(self):
-        m = str(self.mount_a.resolve())
-        now = time.time()
-        old_res = os.environ.get("GEMINI_APP_RUN_RESERVE_SEC")
-        old_hg = os.environ.get("GEMINI_APP_RUN_HARD_RESERVE_SEC")
-        os.environ["GEMINI_APP_RUN_RESERVE_SEC"] = "180"
-        os.environ["GEMINI_APP_RUN_HARD_RESERVE_SEC"] = "20"
-        try:
-            pool = {
+        # build_dock_new_conv_title：无 line_name 与带 line_name 均保留 [Dock] 与 ·#<4位tag> 且 <=28
+        t_auto = mod.build_dock_new_conv_title(Path("/tmp/geminidock"), "brief", "1234")
+        self.assertTrue(t_auto.startswith("[Dock] "))
+        self.assertTrue(t_auto.endswith("·#1234"))
+        self.assertLessEqual(len(t_auto), mod.MAX_CONV_TITLE_CHARS)
+
+        t_line = mod.build_dock_new_conv_title(Path("/tmp/geminidock"), "very-long-brief-name", "9a8b", line_name="AI-Harness")
+        self.assertTrue(t_line.startswith("[Dock] "))
+        self.assertTrue(t_line.endswith("·#9a8b"))
+        self.assertLessEqual(len(t_line), mod.MAX_CONV_TITLE_CHARS)
+
+        t_no_dup = mod.build_dock_new_conv_title(Path("/tmp/geminidock"), "brief", "abcd", line_name="[Dock] Harness")
+        self.assertFalse(t_no_dup.startswith("[Dock] [Dock]"))
+        self.assertTrue(t_no_dup.startswith("[Dock] Harness"))
+        self.assertTrue(t_no_dup.endswith("·#abcd"))
+        self.assertLessEqual(len(t_no_dup), mod.MAX_CONV_TITLE_CHARS)
+
+    def test_prepare_pool_rename_success_and_minimized_pending(self):
+        """cmd_prepare_pool 改名成功写 conv_title，最小化失败(code=14)不写假 conv_title 而标 rename_pending。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mount_dir = tmp / "Projects"
+            mount_dir.mkdir()
+            mod, _state_dir = self._setup_temp_mod(tmp)
+
+            calls = []
+            seq = iter(["sidebar.conversation.slot1", "sidebar.conversation.slot2"])
+            rename_results = iter([
+                (0, {"ok": True, "code": 0, "renamed": True}),
+                (14, {"ok": False, "code": 14, "error": "窗口已最小化，无法执行右键重命名"}),
+            ])
+
+            def fake_helper(args, timeout_sec=None):
+                calls.append(list(args))
+                if args[0] == "prepare-pool-slot":
+                    return 0, {"ok": True, "code": 0, "conv_id": next(seq), "mount_dir": str(mount_dir), "slot_idle_ready": True}
+                if args[0] == "rename-conv":
+                    return next(rename_results)
+                return 0, {"ok": True}
+
+            ns = argparse.Namespace(dir=str(mount_dir), count=2)
+            buf = io.StringIO()
+            with unittest.mock.patch.object(mod, "run_helper_json", side_effect=fake_helper), \
+                 contextlib.redirect_stdout(buf):
+                rc = mod.cmd_prepare_pool(ns)
+            self.assertEqual(rc, 0)
+            pool = mod.load_pool()
+            e1 = pool["conversations"]["sidebar.conversation.slot1"]
+            e2 = pool["conversations"]["sidebar.conversation.slot2"]
+
+            # slot1 改名成功
+            self.assertEqual(e1.get("conv_title"), "[Dock] Projects #1")
+            self.assertEqual(e1.get("slot_index"), 1)
+            self.assertFalse(e1.get("rename_pending", False))
+            self.assertNotIn("pending_conv_title", e1)
+
+            # slot2 最小化改名失败：严禁写假 conv_title，记录 rename_pending + pending_conv_title
+            self.assertNotIn("conv_title", e2)
+            self.assertTrue(e2.get("rename_pending"))
+            self.assertEqual(e2.get("pending_conv_title"), "[Dock] Projects #2")
+            self.assertEqual(e2.get("slot_index"), 2)
+            self.assertIn("待窗口非最小化时自动补改", buf.getvalue())
+
+    def test_cmd_run_new_menu_auto_dock_title_and_failure_marks_pending(self):
+        """cmd_run 新开会话(new_menu)未传 --conv-title/--line 时自动拼 [Dock] 标题；改名失败不写假 conv_title。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj = tmp / "myproj"
+            proj.mkdir()
+            brief = tmp / "spec.md"
+            brief.write_text("# brief\n", encoding="utf-8")
+            mod, _state_dir = self._setup_temp_mod(tmp)
+
+            for fail_rename, cid in ((False, "sidebar.conversation.new_ok"), (True, "sidebar.conversation.new_fail")):
+                rename_calls = []
+
+                def fake_helper(args, timeout_sec=None, _cid=cid, _fail=fail_rename, _calls=rename_calls):
+                    cmd = args[0]
+                    if cmd == "resolve-mount":
+                        return 0, {"ok": True, "folder_mode": "exact", "mount_dir": str(proj)}
+                    if cmd == "dispatch":
+                        # 立刻写出 DONE 结果让 cmd_run 快速结束
+                        task_dirs = sorted((proj / ".gemini-task").iterdir())
+                        (task_dirs[-1] / "result.md").write_text("ok\nDONE\n", encoding="utf-8")
+                        return 0, {
+                            "ok": True,
+                            "code": 0,
+                            "conv_id": _cid,
+                            "mount_dir": str(proj),
+                            "folder_mode": "exact",
+                            "dispatch_mode": "new_menu",
+                        }
+                    if cmd == "rename-conv":
+                        _calls.append(list(args))
+                        if _fail:
+                            return 14, {"ok": False, "code": 14, "error": "窗口已最小化，无法重命名"}
+                        return 0, {"ok": True, "code": 0, "renamed": True}
+                    return 0, {"ok": True}
+
+                ns = argparse.Namespace(
+                    dir=str(proj),
+                    brief=str(brief),
+                    timeout=1.0,
+                    poll=0.05,
+                    allow_open_panel=False,
+                    allow_folder_menu=True,
+                    conv_id="",
+                    model="",
+                    line="",
+                    app_tag="",
+                    conv_title="",
+                    quality_gate=False,
+                    no_quality_gate=True,
+                    steer_file="",
+                )
+                with unittest.mock.patch.object(mod, "run_helper_json", side_effect=fake_helper), \
+                     unittest.mock.patch.object(mod, "DONE_RECHECK_DELAY_SEC", 0.01), \
+                     unittest.mock.patch.object(mod, "maybe_auto_restart_gemini_app_locked", return_value=(False, {})), \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    rc = mod.cmd_run(ns)
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(rename_calls), 1, rename_calls)
+                attempted_title = rename_calls[0][rename_calls[0].index("--title") + 1]
+                self.assertTrue(attempted_title.startswith("[Dock] "), attempted_title)
+                self.assertLessEqual(len(attempted_title), mod.MAX_CONV_TITLE_CHARS)
+                pool = mod.load_pool()
+                entry = pool["conversations"][cid]
+                if not fail_rename:
+                    self.assertEqual(entry.get("conv_title"), attempted_title)
+                    self.assertFalse(entry.get("rename_pending", False))
+                else:
+                    self.assertNotIn("conv_title", entry)
+                    self.assertTrue(entry.get("rename_pending"))
+                    self.assertEqual(entry.get("pending_conv_title"), attempted_title)
+
+    def test_heal_pending_pool_renames_and_cmd_run_trigger(self):
+        """窗口恢复后自动补改 rename_pending 并清标；窗口仍最小化时立即中止且不阻断主任务。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj = tmp / "healproj"
+            proj.mkdir()
+            brief = tmp / "task.md"
+            brief.write_text("# task\n", encoding="utf-8")
+            mod, _state_dir = self._setup_temp_mod(tmp)
+
+            # 1) 窗口仍最小化：遇到首个最小化错误立即停止，不尝试剩余条目
+            mod.save_pool({
                 "conversations": {
-                    # In 20s hard guard -> excluded
-                    "c_guard": {"mount_dir": m, "status": "idle", "turns": 0, "last_used_ts": now - 5, "reserved_until": now + 175, "last_done": True, "last_outcome": "done"},
-                    # Soft reserve (past 20s guard) -> tier 2
-                    "c_soft_newer": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": now - 30, "reserved_until": now + 150, "last_done": True, "last_outcome": "done"},
-                    "c_soft_older": {"mount_dir": m, "status": "idle", "turns": 5, "last_used_ts": now - 100, "reserved_until": now + 80, "last_done": True, "last_outcome": "done"},
-                    # Past reserve -> tier 1 (turns asc, last_used_ts asc)
-                    "c_free_2": {"mount_dir": m, "status": "idle", "turns": 4, "last_used_ts": now - 300, "reserved_until": now - 10, "last_done": True, "last_outcome": "done"},
-                    "c_free_1": {"mount_dir": m, "status": "idle", "turns": 2, "last_used_ts": now - 200, "reserved_until": 0.0, "last_done": True, "last_outcome": "done"},
+                    "c_p1": {"mount_dir": str(proj), "status": "idle", "rename_pending": True, "pending_conv_title": "[Dock] Projects #1"},
+                    "c_p2": {"mount_dir": str(proj), "status": "idle", "rename_pending": True, "pending_conv_title": "[Dock] Projects #2"},
                 }
-            }
-            pref, excl = self.mod.pool_candidates_for_mount(pool, m)
-            self.assertEqual(pref, ["c_free_1", "c_free_2", "c_soft_older", "c_soft_newer"])
-            self.assertIn("c_guard", excl)
-        finally:
-            if old_res is not None:
-                os.environ["GEMINI_APP_RUN_RESERVE_SEC"] = old_res
-            else:
-                os.environ.pop("GEMINI_APP_RUN_RESERVE_SEC", None)
-            if old_hg is not None:
-                os.environ["GEMINI_APP_RUN_HARD_RESERVE_SEC"] = old_hg
-            else:
-                os.environ.pop("GEMINI_APP_RUN_HARD_RESERVE_SEC", None)
+            })
+            tried_min = []
 
-    def test_graded_failure_recovery_and_prune_idle_retains_timeout_slots(self):
-        m = str(self.mount_a.resolve())
-        pool = {
-            "conversations": {
-                "c_timeout": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 200.0, "last_done": False, "last_outcome": "timeout"},
-                "c_attn": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "last_done": False, "last_outcome": "needs_attention"},
-                "c_mismatch": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "last_done": False, "last_outcome": "mount_mismatch"},
-                "c_done1": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 150.0, "last_done": True, "last_outcome": "done"},
-                "c_done2": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 140.0, "last_done": True, "last_outcome": "done"},
-            }
-        }
-        pref, excl = self.mod.pool_candidates_for_mount(pool, m)
-        self.assertIn("c_timeout", pref)
-        self.assertIn("c_attn", excl)
-        self.assertIn("c_mismatch", excl)
-        pruned = self.mod.prune_idle_pool_entries(pool, max_idle_per_mount=3)
-        self.assertEqual(pruned, 2)
-        self.assertIn("c_timeout", pool["conversations"])
-        self.assertNotIn("c_attn", pool["conversations"])
-        self.assertNotIn("c_mismatch", pool["conversations"])
+            def fake_min(args, timeout_sec=None):
+                tried_min.append(args[args.index("--conv-id") + 1])
+                return 14, {"ok": False, "code": 14, "error": "窗口已最小化，跳过改名"}
 
-    def test_filter_preferred_convs_live_auto_prunes_zombie_slot(self):
-        m = str(self.mount_a.resolve())
-        pool = {
-            "conversations": {
-                "c_zombie": {"mount_dir": m, "status": "idle", "turns": 0, "last_used_ts": 100.0},
-            }
-        }
-        orig_run = self.mod.run_helper_json
-        self.mod.run_helper_json = lambda args, timeout_sec=None: (
-            0, {"ok": True, "gemini_running": True, "conv_found": False, "message": "not found"}
-        )
-        try:
-            pref, excl, dirty = self.mod.filter_preferred_convs_live(["c_zombie"], [], pool)
-            self.assertEqual(pref, [])
-            self.assertIn("c_zombie", excl)
-            self.assertTrue(dirty)
-            self.assertNotIn("c_zombie", pool["conversations"])
-        finally:
-            self.mod.run_helper_json = orig_run
+            with unittest.mock.patch.object(mod, "run_helper_json", side_effect=fake_min):
+                healed = mod.heal_pending_pool_renames(current_cid="c_other")
+            self.assertEqual(healed, 0)
+            self.assertEqual(len(tried_min), 1, "遇到最小化错误应立即停止扫描后续条目")
+            pool_after_min = mod.load_pool()
+            self.assertTrue(pool_after_min["conversations"]["c_p1"].get("rename_pending"))
+            self.assertNotIn("conv_title", pool_after_min["conversations"]["c_p1"])
 
-    def test_dispatch_new_conversation_locked_forbids_wild_conv(self):
-        m = str(self.mount_a.resolve())
-        self.mod.STATE_DIR.mkdir(parents=True, exist_ok=True)
-        self.mod.save_pool({
-            "conversations": {
-                "c1": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "conv_title": "[任务槽] Projects #1", "slot_index": 1},
-                "c2": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0, "conv_title": "[任务槽] Projects #2", "slot_index": 2},
-            }
-        })
-        seen_calls = []
-        orig_run = self.mod.run_helper_json
-        self.mod.run_helper_json = lambda args, timeout_sec=None: (seen_calls.append(list(args)) or (0, {"ok": True, "conv_id": "c2", "mount_dir": m}))
-        try:
-            code, resp, new_cid = self.mod.dispatch_new_conversation_locked(
-                self.child_a, m, "prompt", "t1", os.getpid(), {"c1"}, False, allow_folder_menu=False
+            # 2) 后续 cmd_run 复用 c_p1 且窗口恢复：自动触发补改 c_p1 与 c_p2 并清除 rename_pending
+            healed_cids = []
+
+            def fake_cmd_run_helper(args, timeout_sec=None):
+                cmd = args[0]
+                if cmd == "resolve-mount":
+                    return 0, {"ok": True, "folder_mode": "exact", "mount_dir": str(proj)}
+                if cmd == "conv-status":
+                    return 0, {"ok": True, "gemini_running": True, "conv_found": True, "in_progress": False, "needs_attention": False}
+                if cmd == "dispatch":
+                    task_dirs = sorted((proj / ".gemini-task").iterdir())
+                    (task_dirs[-1] / "result.md").write_text("ok\nDONE\n", encoding="utf-8")
+                    return 0, {
+                        "ok": True,
+                        "code": 0,
+                        "conv_id": "c_p1",
+                        "mount_dir": str(proj),
+                        "folder_mode": "exact",
+                        "dispatch_mode": "reuse",
+                    }
+                if cmd == "rename-conv":
+                    healed_cids.append((args[args.index("--conv-id") + 1], args[args.index("--title") + 1]))
+                    return 0, {"ok": True, "code": 0, "renamed": True}
+                return 0, {"ok": True}
+
+            ns = argparse.Namespace(
+                dir=str(proj),
+                brief=str(brief),
+                timeout=1.0,
+                poll=0.05,
+                allow_open_panel=False,
+                allow_folder_menu=False,
+                conv_id="",
+                model="",
+                line="",
+                app_tag="",
+                conv_title="",
+                quality_gate=False,
+                no_quality_gate=True,
+                steer_file="",
             )
-            self.assertEqual(code, 0)
-            self.assertEqual(new_cid, "c2")
-            self.assertEqual(len(seen_calls), 1)
-            self.assertIn("--no-extra-scan", seen_calls[0])
-            self.assertNotIn("--allow-folder-menu", seen_calls[0])
-            # When all slots excluded, returns code 13 without calling helper
-            seen_calls.clear()
-            code2, resp2, cid2 = self.mod.dispatch_new_conversation_locked(
-                self.child_a, m, "prompt", "t2", os.getpid(), {"c1", "c2"}, False, allow_folder_menu=False
-            )
-            self.assertEqual(code2, 13)
-            self.assertEqual(cid2, "")
-            self.assertEqual(seen_calls, [])
-        finally:
-            self.mod.run_helper_json = orig_run
-
-    def test_latest_task_needs_attention_excluded_when_last_done_missing(self):
-        m = str(self.mount_a.resolve())
-        self.mod.TASKS_DIR.mkdir(parents=True, exist_ok=True)
-        (self.mod.TASKS_DIR / "t1.json").write_text(
-            json.dumps({"conv_id": "c_legacy_attn", "started_ts": 200.0, "status": "partial", "app_state": "needs_attention"}),
-            encoding="utf-8",
-        )
-        (self.mod.TASKS_DIR / "t2.json").write_text(
-            json.dumps({"conv_id": "c_legacy_timeout", "started_ts": 200.0, "status": "timeout", "app_state": "stopped"}),
-            encoding="utf-8",
-        )
-        pool = {
-            "conversations": {
-                "c_legacy_attn": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0},
-                "c_legacy_timeout": {"mount_dir": m, "status": "idle", "turns": 1, "last_used_ts": 100.0},
-            }
-        }
-        pref, excl = self.mod.pool_candidates_for_mount(pool, m)
-        self.assertIn("c_legacy_attn", excl)
-        self.assertIn("c_legacy_timeout", pref)
+            with unittest.mock.patch.object(mod, "run_helper_json", side_effect=fake_cmd_run_helper), \
+                 unittest.mock.patch.object(mod, "DONE_RECHECK_DELAY_SEC", 0.01), \
+                 unittest.mock.patch.object(mod, "maybe_auto_restart_gemini_app_locked", return_value=(False, {})), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = mod.cmd_run(ns)
+            self.assertEqual(rc, 0)
+            self.assertEqual(dict(healed_cids), {"c_p1": "[Dock] Projects #1", "c_p2": "[Dock] Projects #2"})
+            pool_healed = mod.load_pool()
+            for cid, expected in (("c_p1", "[Dock] Projects #1"), ("c_p2", "[Dock] Projects #2")):
+                self.assertEqual(pool_healed["conversations"][cid].get("conv_title"), expected)
+                self.assertFalse(pool_healed["conversations"][cid].get("rename_pending", False))
+                self.assertNotIn("pending_conv_title", pool_healed["conversations"][cid])
 
 
 if __name__ == "__main__":
